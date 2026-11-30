@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+import os
+import random
+
+import pytest
+
+from pe_builder import PEBuilder, SectionSpec, reference_pe_checksum
+from pe_triage.core import checksum as checksum_module
+from pe_triage.core.checksum import CHECKSUM_FIELD_OFFSET, checksum_field_offset, compute_pe_checksum
+from pe_triage.core.errors import ParseError
+
+
+def test_field_offset():
+    assert CHECKSUM_FIELD_OFFSET == 64
+    assert checksum_field_offset(0x80) == 0x80 + 24 + 64
+
+
+@pytest.mark.parametrize("plus", [False, True])
+def test_matches_the_reference_algorithm_and_the_stored_value(plus):
+    built = PEBuilder(pe32_plus=plus, checksum="auto", imports=[("KERNEL32.dll", ["ExitProcess"])],
+                      overlay=b"\x01\x02\x03").build()
+    data = built.bytes()
+    stored = int.from_bytes(data[built.checksum_offset:built.checksum_offset + 4], "little")
+    assert compute_pe_checksum(data, built.checksum_offset) == stored == reference_pe_checksum(data, built.checksum_offset)
+
+
+def test_known_answer_for_a_fixed_image():
+    # Value computed with pefile 2024.8.26 PE.generate_checksum() for this exact image.
+    built = PEBuilder(timestamp=0x5F3E9A1C, sections=[SectionSpec(b".text", bytes(range(256)) * 2)]).build()
+    assert compute_pe_checksum(built.bytes(), built.checksum_offset) == KNOWN_CHECKSUM
+
+
+KNOWN_CHECKSUM = 0x9768
+
+
+def test_stored_field_is_ignored():
+    built = PEBuilder().build()
+    first = compute_pe_checksum(built.bytes(), built.checksum_offset)
+    built.u32(built.checksum_offset, 0xDEADBEEF)
+    assert compute_pe_checksum(built.bytes(), built.checksum_offset) == first
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_random_buffers_match_the_reference(seed):
+    rng = random.Random(seed)
+    data = bytes(rng.getrandbits(8) for _ in range(rng.randint(70, 3000)))
+    offset = rng.randint(0, len(data) - 4)  # unaligned offsets and odd lengths included
+    assert compute_pe_checksum(data, offset) == reference_pe_checksum(data, offset)
+    assert compute_pe_checksum(bytearray(data), offset) == compute_pe_checksum(memoryview(data), offset)
+
+
+def test_sixteen_bit_word_path_agrees():
+    data = memoryview(os.urandom(4099))
+    assert checksum_module._fold(checksum_module._word_sum(data, "H")) == checksum_module._fold(
+        checksum_module._word_sum(data, "I")
+    )
+
+
+def test_all_zero_and_all_ones_buffers():
+    zeros = bytes(128)
+    assert compute_pe_checksum(zeros, 64) == reference_pe_checksum(zeros, 64) == 128
+    ones = b"\xff" * 130
+    assert compute_pe_checksum(ones, 64) == reference_pe_checksum(ones, 64)
+
+
+def test_field_outside_the_data():
+    for offset in (-1, 125, 1000):
+        with pytest.raises(ParseError):
+            compute_pe_checksum(bytes(128), offset)
+
+
+def test_against_pefile_when_installed():
+    pefile = pytest.importorskip("pefile")
+    rng = random.Random(7)
+    for index in range(10):
+        built = PEBuilder(
+            pe32_plus=bool(index % 2),
+            sections=[SectionSpec(b".text", bytes(rng.getrandbits(8) for _ in range(rng.randint(1, 3000))))],
+            overlay=bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 9))),
+        ).build()
+        data = built.bytes()
+        assert compute_pe_checksum(data, built.checksum_offset) == pefile.PE(data=data).generate_checksum()
