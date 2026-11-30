@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import struct
 
 import binaryninja as bn
@@ -28,8 +29,11 @@ def _views(data: bytes, base=None):
 
 def _jumping_image() -> bytes:
     jump = b"\xe9" + struct.pack("<i", 0x2000 - 0x1005)
+    # The jump target starts with int3 so the entry chain always ends at .stub (random bytes there could decode as
+    # another jmp and move the chain on); the rest is seeded noise so the section is reliably high entropy.
+    stub = b"\xcc" + random.Random(0x2000).randbytes(0x3FF)
     return PEBuilder(imports=[("KERNEL32.dll", ["ExitProcess"])], tls_callbacks=[0x1008],
-                     sections=[SectionSpec(b".text", jump + b"\xcc" * 16), SectionSpec(b".stub", os.urandom(0x400), SCN_RWX)],
+                     sections=[SectionSpec(b".text", jump + b"\xcc" * 16), SectionSpec(b".stub", stub, SCN_RWX)],
                      resources=[(10, 1, 1033, PEBuilder().build().bytes())]).build().bytes()
 
 
