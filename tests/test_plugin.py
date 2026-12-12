@@ -164,17 +164,68 @@ def test_export_command(plugin_env, tmp_path):
     assert any("Could not write" in entry[1] for entry in bn.LOG if entry[0] == "error")
 
 
-def test_export_cleans_up_after_a_failed_write(plugin_env, tmp_path, monkeypatch):
+def test_a_failed_export_write_is_reported_and_leaves_no_temporary_files(plugin_env, tmp_path, monkeypatch):
     _, pe = _views(_sample())
     plugin_env.cmd_triage(pe)
+    target = str(tmp_path / "out.json")
+    real_open = open
 
-    def failing_replace(source, destination):
-        raise OSError("disk full")
+    def failing_open(path, *args, **kwargs):
+        if str(path) == target:
+            raise OSError("disk full")
+        return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(plugin_env.os, "replace", failing_replace)
-    bn.queue_response("save_filename", str(tmp_path / "out.json"))
+    monkeypatch.setattr("builtins.open", failing_open)
+    bn.queue_response("save_filename", target)
     assert plugin_env.cmd_export_json(pe) is None
-    assert os.listdir(tmp_path) == []
+    assert any(entry[0] == "error" and "Could not write" in entry[1] and "disk full" in entry[1] for entry in bn.LOG)
+    assert os.listdir(tmp_path) == []  # no temporary files left behind
+    assert not [name for name in os.listdir(tmp_path) if name.startswith(".pe-triage-") and name.endswith(".tmp")]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_exported_files_follow_the_umask(plugin_env, tmp_path):
+    _, pe = _views(_sample())
+    plugin_env.cmd_triage(pe)
+    target = tmp_path / "out.json"
+    bn.queue_response("save_filename", str(target))
+    assert plugin_env.cmd_export_json(pe) == str(target)
+    mask = os.umask(0)
+    os.umask(mask)
+    assert target.stat().st_mode & 0o777 == 0o666 & ~mask  # not the 0600 of a temporary file
+
+
+@pytest.mark.parametrize(
+    "stored, expected",
+    [("..\\..\\evil.exe", "evil.pe-triage.json"), ("/etc/passwd", "passwd.pe-triage.json"),
+     ("C:\\x\\a.exe", "a.pe-triage.json"), ("", "report.pe-triage.json"), ("sample.exe", "sample.pe-triage.json")],
+)
+def test_the_suggested_export_name_is_a_plain_file_name(plugin_env, stored, expected):
+    from dataclasses import replace
+
+    from pe_triage.core.serialize import TriageState
+
+    _, pe = _views(_sample())
+    plugin_env.cmd_triage(pe)
+    state = adapter.load_state(pe)
+    adapter.save_state(pe, TriageState(replace(state.report, file_name=stored)))
+    assert plugin_env.cmd_export_json(pe) is None  # the dialog is cancelled
+    assert bn.SAVE_DEFAULTS[-1] == expected
+
+
+def test_control_characters_never_reach_the_suggested_export_name(plugin_env):
+    from dataclasses import replace
+
+    from pe_triage.core.serialize import TriageState
+
+    _, pe = _views(_sample())
+    plugin_env.cmd_triage(pe)
+    state = adapter.load_state(pe)
+    adapter.save_state(pe, TriageState(replace(state.report, file_name="\x00\x1b.exe")))
+    plugin_env.cmd_export_markdown(pe)
+    suggested = bn.SAVE_DEFAULTS[-1]
+    assert suggested.endswith(".pe-triage.md") and suggested.isprintable()
+    assert not any(char in suggested for char in '<>:"|?*/\\')
 
 
 def test_clear_command(plugin_env):
@@ -232,6 +283,47 @@ def test_triage_on_open(plugin_env):
     raw = bn.BinaryView(_sample(), view_type="Raw")
     plugin_env._on_initial_analysis(raw)
     assert adapter.STATE_KEY not in raw.metadata
+
+
+def test_only_one_triage_run_per_binary_at_a_time(plugin_env, monkeypatch):
+    _, pe = _views(_sample())
+    key = plugin_env._view_key(pe)
+    assert key == ("session", pe.file.session_id)
+    assert plugin_env._view_key(pe.parent_view) == key  # every view of the file shares the claim
+    monkeypatch.setattr(plugin_env, "_IN_FLIGHT", {key})  # a run of this binary is in progress
+    bn.UI_ENABLED = True
+    assert plugin_env.cmd_triage(pe) is None
+    assert bn.MESSAGES[-1][1] == "PE Triage is already running for this binary."
+    assert bn.BackgroundTaskThread.started == []
+    bn.Settings().set_bool("pe_triage.runOnOpen", True)
+    plugin_env._on_initial_analysis(pe)
+    assert bn.BackgroundTaskThread.started == [] and adapter.STATE_KEY not in pe.metadata
+    plugin_env._IN_FLIGHT.clear()
+    task = plugin_env.cmd_triage(pe)
+    assert task is not None and task.report is not None
+    assert plugin_env._IN_FLIGHT == set()  # released when the run ended
+    assert plugin_env.cmd_triage(pe) is not None  # so the next run starts
+
+
+def test_the_claim_is_released_when_a_run_fails_or_does_not_start(plugin_env, monkeypatch):
+    _, pe = _views(_sample())
+    monkeypatch.setattr(plugin_env, "_IN_FLIGHT", set())
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(adapter, "run_triage", broken)
+    assert "RuntimeError: boom" in plugin_env.cmd_triage(pe).error
+    assert plugin_env._IN_FLIGHT == set()
+
+    def refuse(self):
+        raise RuntimeError("no thread")
+
+    monkeypatch.setattr(plugin_env.TriageTask, "start", refuse)
+    with pytest.raises(RuntimeError):
+        plugin_env.cmd_triage(pe)
+    assert plugin_env._IN_FLIGHT == set()
+    assert plugin_env._view_key(object())[0] == "object"  # no file metadata: the object itself
 
 
 def test_triage_on_open_never_raises(plugin_env, monkeypatch):

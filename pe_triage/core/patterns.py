@@ -1,4 +1,4 @@
-"""Hex byte patterns with wildcards, as PEiD and Detect It Easy write them.
+"""Hex byte patterns with wildcards, in the notation of PEiD-style signature files.
 
 A pattern is a list of space-separated tokens: two hex digits match one byte,
 ``??`` matches any byte, and a token with one ``?`` (``?0``, ``A?``) matches

@@ -7,6 +7,8 @@ ordinals), TLS directory with callbacks, debug directory (CodeView RSDS and
 REPRO entries), CLR header, COFF symbol table, overlay and certificate table.
 Checksums are computed with straightforward reference implementations
 written from the published algorithms, separately from the code under test.
+Everything the builder writes is synthetic: the DOS stub is a minimal one of
+its own (``mov ax, 4C01h; int 21h`` and a short text), not a linker's stub.
 """
 
 from __future__ import annotations
@@ -15,11 +17,8 @@ import struct
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
-DOS_STUB = (
-    bytes.fromhex("0e1fba0e00b409cd21b8014ccd21")
-    + b"This program cannot be run in DOS mode.\r\r\n$"
-    + b"\x00" * 7
-)
+#: A minimal DOS program of the builder's own: ``mov ax, 4C01h; int 21h`` (exit with code 1) and a text.
+DOS_STUB = (bytes.fromhex("b8014ccd21") + b"Synthetic PE test image.\r\n$").ljust(64, b"\x00")
 assert len(DOS_STUB) == 64
 
 SCN_CODE = 0x60000020  # code, execute, read
@@ -122,17 +121,24 @@ def align(value: int, alignment: int) -> int:
 
 
 def reference_pe_checksum(data: bytes, field_offset: int) -> int:
-    """Literal port of imagehlp's ChkSum/CheckSumMappedFile (16-bit loop, USHORT arithmetic)."""
-    partial = 0
-    padded = data + (b"\x00" if len(data) % 2 else b"")
+    """Word-by-word reference of the PE checksum, written separately from the code under test.
+
+    The 16-bit little-endian words of the file are added with end-around
+    carry, the two 16-bit halves of the stored CheckSum field are subtracted
+    again with borrow, and the file length is added.
+    """
+    padded = data + b"\x00" * (len(data) % 2)
+    total = 0
     for index in range(0, len(padded), 2):
-        partial += padded[index] | (padded[index + 1] << 8)
-        partial = (partial >> 16) + (partial & 0xFFFF)
-    partial = ((partial >> 16) + partial) & 0xFFFF
-    for half in (data[field_offset] | (data[field_offset + 1] << 8), data[field_offset + 2] | (data[field_offset + 3] << 8)):
-        partial = (partial - (1 if partial < half else 0)) & 0xFFFF
-        partial = (partial - half) & 0xFFFF
-    return (partial + len(data)) & 0xFFFFFFFF
+        total += int.from_bytes(padded[index:index + 2], "little")
+    while total > 0xFFFF:  # end-around carry
+        total = (total & 0xFFFF) + (total >> 16)
+    low = int.from_bytes(data[field_offset:field_offset + 2], "little")
+    high = int.from_bytes(data[field_offset + 2:field_offset + 4], "little")
+    for half in (low, high):
+        borrow = 1 if total < half else 0
+        total = (total - half - borrow) & 0xFFFF
+    return (total + len(data)) & 0xFFFFFFFF
 
 
 def reference_rich_key(prefix: bytes, entries: Sequence[Tuple[int, int, int]]) -> int:

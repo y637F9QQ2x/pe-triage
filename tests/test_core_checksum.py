@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import os
 import random
 
 import pytest
 
+from noise import noise as make_noise
 from pe_builder import PEBuilder, SectionSpec, reference_pe_checksum
 from pe_triage.core import checksum as checksum_module
 from pe_triage.core.checksum import CHECKSUM_FIELD_OFFSET, checksum_field_offset, compute_pe_checksum
@@ -31,7 +31,7 @@ def test_known_answer_for_a_fixed_image():
     assert compute_pe_checksum(built.bytes(), built.checksum_offset) == KNOWN_CHECKSUM
 
 
-KNOWN_CHECKSUM = 0x9768
+KNOWN_CHECKSUM = 0x1736  # 5942; pefile 2024.8.26 and reference_pe_checksum agree on this synthetic image
 
 
 def test_stored_field_is_ignored():
@@ -51,7 +51,7 @@ def test_random_buffers_match_the_reference(seed):
 
 
 def test_sixteen_bit_word_path_agrees():
-    data = memoryview(os.urandom(4099))
+    data = memoryview(make_noise(54, 4099))
     assert checksum_module._fold(checksum_module._word_sum(data, "H")) == checksum_module._fold(
         checksum_module._word_sum(data, "I")
     )

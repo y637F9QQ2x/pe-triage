@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 import struct
 
 import pytest
 
+from noise import noise
 from pe_builder import SCN_DATA, SCN_RWX, PEBuilder, SectionSpec, manifest_blob, version_info_blob, win_certificate
 from pe_triage.core.annotate import COMMENT_PREFIX, entry_target_comment
 from pe_triage.core.errors import ParseError
@@ -26,7 +26,8 @@ from pe_triage.core.timefmt import format_date
 from pe_triage.core.userdb import parse_user_database
 
 NOW = 1_800_000_000
-UPX_STUB = bytes.fromhex("60be00104000 8dbe00f0ffff".replace(" ", "")) + b"\x90" * 16
+#: Synthetic stub code (mov eax, 'MYPK'; push eax; ret).
+STUB = bytes.fromhex("b84d59504b50c3") + b"\x90" * 16
 
 
 def _rich_report() -> TriageReport:
@@ -34,13 +35,13 @@ def _rich_report() -> TriageReport:
     data = PEBuilder(
         dll=True, exports=["Run", ("Fwd", "KERNEL32.Sleep")], export_name="demo.dll",
         imports=[("KERNEL32.dll", ["ExitProcess"])], delay_imports=[("USER32.dll", ["MessageBoxW"])],
-        sections=[SectionSpec(b".text", jump + b"\xcc" * 16), SectionSpec(b".stub", UPX_STUB, SCN_RWX)],
+        sections=[SectionSpec(b".text", jump + b"\xcc" * 16), SectionSpec(b".stub", STUB, SCN_RWX)],
         resources=[(16, 1, 1033, version_info_blob([("CompanyName", "Example <b>Corp</b>"), ("Comments", "x")])),
                    (24, 1, 1033, manifest_blob()), (10, 7, 1033, PEBuilder().build().bytes()),
-                   ("BLOB", 1, 0, os.urandom(8192))],
+                   ("BLOB", 1, 0, noise(40, 8192))],
         certificate=win_certificate(64), tls_callbacks=[0x1004], rich=[(0x102, 30133, 1)],
     ).build().bytes()
-    database = parse_user_database("[Stub]\nsignature = 60 BE\n", "mine.txt")
+    database = parse_user_database("[Stub]\nsignature = B8 4D\n", "mine.txt")
     return triage(data, "demo.dll", now=NOW, tool_version="9.9.9", user_signatures=database)
 
 
@@ -85,14 +86,14 @@ def test_rendering_of_the_new_sections():
     assert "| Certificates | 76 bytes at" in markdown and "revision 0x0200, type 2" in markdown
     assert "## Version information" in markdown and "Example &lt;b&gt;Corp&lt;\\/b&gt;" in markdown
     assert "## Resources" in markdown and "| PE image |" in markdown
-    assert "| 0x102 | Linker1400 | linker | 30133 | Visual Studio 2019 16.11 (MSVC 14.29.30133) | 1 |" in markdown
+    assert "| Product id | Build | Count |" in markdown and "| 0x102 | 30133 | 1 |" in markdown
     assert "Confidence values are fixed signature weights" in markdown
     assert "Anomaly score: each check counts once" in markdown
     assert "binaryninja://" not in markdown  # no view, no links
     text = render_text(report)
     assert "Version information: CompanyName = Example <b>Corp</b>" in text
     assert "Resource RCDATA/7/1033:" in text and ", PE image" in text
-    assert "Linker1400 build 30133 x1 (Visual Studio 2019 16.11 (MSVC 14.29.30133))" in text
+    assert "product id 0x102 build 30133 x1" in text
     assert "(anomaly score: each check counts once" in text and "(Confidence values" in text
 
 
@@ -112,6 +113,26 @@ def test_rendering_for_a_rebased_view():
     text = render_text(report, view)
     assert "TLS callbacks: 0: VA 0x7ff001004 in .text, tls_callback_0" in text
     assert "Annotations applied: Functions created: 0x7ff001004" in text
+
+
+def _far_header_pe(e_lfanew: int = 0x400) -> bytes:
+    """A PE start whose PE header lies far behind the DOS header (e_lfanew up to 0x1000 is accepted)."""
+    head = bytearray(e_lfanew + 0x40)
+    head[0:2] = b"MZ"
+    struct.pack_into("<I", head, 0x3C, e_lfanew)
+    head[e_lfanew:e_lfanew + 4] = b"PE\x00\x00"
+    return bytes(head)
+
+
+def test_a_resource_pe_with_a_far_header_is_found_by_the_report_and_the_anomalies():
+    data = PEBuilder(resources=[(10, 5, 1033, _far_header_pe()), (10, 6, 1033, b"\x01" * 0x1F0 + _far_header_pe(0x1000)),
+                                (10, 7, 1033, b"\x01" * 0x200 + _far_header_pe())]).build().bytes()
+    report = triage(data, now=NOW)
+    kinds = {item.name: item.kind for item in report.resources}
+    assert kinds == {"5": "PE image", "6": "PE image", "7": ""}  # the image must start in the first 0x200 bytes
+    flagged = [item.detail for item in report.anomalies if item.name == "embedded_pe_in_resource"]
+    assert sorted(flagged) == ["resource RCDATA/5/1033 (1088 bytes) holds a PE image",
+                               "resource RCDATA/6/1033 (4656 bytes) holds a PE image"]
 
 
 def test_many_resources_are_summarised(monkeypatch):

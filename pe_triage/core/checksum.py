@@ -69,7 +69,7 @@ def compute_pe_checksum(data: Buffer, field_offset: int) -> int:
     partial = _fold(_word_sum(view))
     stored = int.from_bytes(view[field_offset:field_offset + 4], "little")
     for half in (stored & 0xFFFF, stored >> 16):
-        # the reference works on a USHORT: subtract with borrow
+        # 16-bit arithmetic, as CheckSumMappedFile produces it: subtract with borrow
         if partial < half:
             partial = (partial - 1) & 0xFFFF
         partial = (partial - half) & 0xFFFF

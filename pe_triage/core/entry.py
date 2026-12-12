@@ -7,7 +7,8 @@ x64): ``jmp rel32``, ``jmp rel8``, ``call rel32`` into a ``pop`` (a call used
 as a jump), ``push imm32; ret`` and ``jmp [mem]`` through a pointer stored in
 the image.  Every hop is translated through the section table; the chain
 stops at the first instruction that is none of these, at a target without
-file data, at a jump into an import slot, and at a loop.
+file data, at a jump into an import slot, and at a loop.  The instruction
+encodings follow the public Intel and AMD architecture manuals.
 """
 
 from __future__ import annotations
@@ -19,12 +20,10 @@ from typing import List, Optional, Tuple
 from .pe_parser import DIR_IAT, ENTRY_BYTES, PEInfo
 from .reader import Buffer, ByteReader
 
-__all__ = ["MAX_HOPS", "Hop", "EntryChain", "follow_entry", "skip_nops"]
+__all__ = ["MAX_HOPS", "Hop", "EntryChain", "follow_entry"]
 
 #: Control transfers followed at most.
 MAX_HOPS = 4
-#: NOP bytes skipped before signatures are compared (padding before a stub).
-MAX_NOPS = 16
 
 
 @dataclass(frozen=True)
@@ -51,14 +50,6 @@ class EntryChain:
 
     def describe(self) -> str:
         return " -> ".join(f"{hop.kind} to RVA {hop.target:#x}" for hop in self.hops)
-
-
-def skip_nops(code: bytes) -> int:
-    """Number of leading ``nop`` (0x90) bytes, at most :data:`MAX_NOPS`."""
-    count = 0
-    while count < min(MAX_NOPS, len(code)) and code[count] == 0x90:
-        count += 1
-    return count
 
 
 def _in_import_slots(pe: PEInfo, rva: int) -> bool:

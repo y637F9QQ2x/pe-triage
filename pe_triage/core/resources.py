@@ -67,8 +67,9 @@ MAX_MANIFEST = 65536
 _DIRECTORY = struct.Struct("<IIHHHH")
 _ENTRY = struct.Struct("<II")
 _DATA_ENTRY = struct.Struct("<IIII")
-_EXECUTION_LEVEL = re.compile(r"requestedExecutionLevel[^>]*?\blevel\s*=\s*[\"']([A-Za-z]+)[\"']", re.IGNORECASE)
-_UI_ACCESS = re.compile(r"requestedExecutionLevel[^>]*?\buiAccess\s*=\s*[\"']([A-Za-z]+)[\"']", re.IGNORECASE)
+_REQUESTED = re.compile(r"requestedExecutionLevel", re.IGNORECASE)
+_LEVEL = re.compile(r"\blevel\s*=\s*[\"']([A-Za-z]+)[\"']", re.IGNORECASE)
+_UI_ACCESS = re.compile(r"\buiAccess\s*=\s*[\"']([A-Za-z]+)[\"']", re.IGNORECASE)
 
 OffsetOf = Callable[[int], Optional[int]]
 Key = Union[int, str]
@@ -286,6 +287,29 @@ def parse_version_info(data: bytes) -> VersionInfo:
     return VersionInfo(tuple(parser.strings), parser.fixed[0], parser.fixed[1])
 
 
+def _element_attribute(text: str, attribute: re.Pattern[str]) -> Optional[re.Match[str]]:
+    """First ``attribute`` match inside a ``requestedExecutionLevel`` element (before its next ``>``).
+
+    Linear in the length of ``text``: each element is searched only up to its closing ``>`` and the
+    search continues after it.  The result equals that of the single pattern
+    ``requestedExecutionLevel[^>]*?<attribute>``: the attribute cannot contain ``>``, later element
+    names before the same ``>`` only search a suffix of the same segment, and ``\\b`` at ``pos``
+    still looks at the preceding character.
+    """
+    position = 0
+    while True:
+        element = _REQUESTED.search(text, position)
+        if element is None:
+            return None
+        close = text.find(">", element.end())
+        if close < 0:
+            close = len(text)
+        found = attribute.search(text, element.end(), close)
+        if found is not None:
+            return found
+        position = close + 1
+
+
 def manifest_execution_level(data: bytes) -> Tuple[str, str]:
     """``(level, uiAccess)`` from a manifest's ``requestedExecutionLevel`` ("" where absent)."""
     raw = bytes(data[:MAX_MANIFEST])
@@ -293,6 +317,6 @@ def manifest_execution_level(data: bytes) -> Tuple[str, str]:
         text = raw[2:].decode("utf-16-le", "replace")
     else:
         text = raw.decode("utf-8", "replace")
-    level = _EXECUTION_LEVEL.search(text)
-    access = _UI_ACCESS.search(text)
+    level = _element_attribute(text, _LEVEL)
+    access = _element_attribute(text, _UI_ACCESS)
     return (level.group(1) if level else "", access.group(1).lower() if access else "")

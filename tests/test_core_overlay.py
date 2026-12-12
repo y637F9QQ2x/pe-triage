@@ -10,7 +10,7 @@ from pe_triage.core.overlay import (
     PYINSTALLER_MAGIC,
     classify_overlay,
     find_embedded_pe,
-    parse_pyinstaller_cookie,
+    find_pyinstaller_cookie,
 )
 from pe_triage.core.pe_parser import parse_pe
 
@@ -54,18 +54,23 @@ def test_cookies_and_versions():
 
 
 def test_pyinstaller_cookie():
-    cookie = PYINSTALLER_MAGIC + struct.pack(">IIII", 5000, 4000, 900, 312) + b"python312.dll".ljust(64, b"\x00")
+    # only the cookie's magic is looked for (its fields are not decoded)
+    cookie = PYINSTALLER_MAGIC + b"\x01" * 80
     info = _overlay(b"\x01" * 512 + cookie)
     assert info.kind == "pyinstaller" and info.pyinstaller is not None
-    assert info.pyinstaller.python_version == "3.12" and info.pyinstaller.python_library == "python312.dll"
-    assert info.pyinstaller.package_length == 5000 and info.pyinstaller.toc_offset == 4000
-    old = PYINSTALLER_MAGIC + struct.pack(">IIII", 10, 2, 3, 27)
-    parsed = parse_pyinstaller_cookie(b"\x00" * 100 + old)
-    assert parsed.python_version == "2.7" and parsed.python_library == ""
-    assert parse_pyinstaller_cookie(b"\x00" * 100 + PYINSTALLER_MAGIC + b"\x00" * 4) is None
-    assert parse_pyinstaller_cookie(b"\x00" * 100) is None
-    odd = parse_pyinstaller_cookie(PYINSTALLER_MAGIC + struct.pack(">IIII", 1, 2, 3, 5))
-    assert odd.python_version == ""
+    data = PEBuilder(overlay=b"\x01" * 512 + cookie).build().bytes()
+    assert info.pyinstaller.offset == data.rindex(PYINSTALLER_MAGIC)
+    assert find_pyinstaller_cookie(b"\x00" * 100 + PYINSTALLER_MAGIC).offset == 100
+    assert find_pyinstaller_cookie(b"\x00" * 100) is None
+    # the magic is searched in the last 4 KiB only
+    assert find_pyinstaller_cookie(PYINSTALLER_MAGIC + b"\x00" * 0x1000) is None
+
+
+def test_removed_installer_cookies_are_not_recognised():
+    # identifiers without a public primary source are not built in (see PROVENANCE.md)
+    for payload in (b"InstallShield data", b"Wise Installation Wizard", b"***messages***", b"FB09" + b"\x00" * 8,
+                    b"idska32\x1a" + b"\x00" * 8):
+        assert _overlay(payload).kind == ""
 
 
 def test_overlay_inside_bounds():

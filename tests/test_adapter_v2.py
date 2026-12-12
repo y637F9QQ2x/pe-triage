@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 import random
 import struct
 
 import binaryninja as bn
+from noise import noise
 from pe_builder import SCN_RWX, PEBuilder, SectionSpec
 from pe_triage import bn_adapter as adapter
 from pe_triage.core.pe_parser import parse_pe
@@ -15,7 +15,8 @@ from pe_triage.core.report import triage
 from pe_triage.core.serialize import TriageState, state_to_json
 
 NOW = 1_800_000_000
-UPX_STUB = bytes.fromhex("60be00104000 8dbe00f0ffff".replace(" ", "")) + b"\x90" * 16
+#: Synthetic stub code (mov eax, 'MYPK'; push eax; ret).
+STUB = bytes.fromhex("b84d59504b50c3") + b"\x90" * 16
 
 
 def _views(data: bytes, base=None):
@@ -57,8 +58,30 @@ def test_tags_mark_every_interesting_place():
     assert all(len(tags) == 1 for tags in pe.tags.values())
 
 
+def test_a_large_leading_resource_does_not_hide_a_later_embedded_image():
+    """More than 64 MiB of resources before an RCDATA image once used up a scan budget, so the image went unseen."""
+    big = bytes(range(256)) * (65 * 4096 + 16)  # a little over 65 MiB, entropy 8.0
+    inner = PEBuilder().build().bytes()
+    data = PEBuilder(resources=[("BIG", 1, 0, big), (10, 2, 1033, inner), (10, 3, 1033, b"\x01\x02" * 64)]
+                     ).build().bytes()
+    del big
+    report = triage(data, now=NOW)
+    assert [entry.label for entry in parse_pe(data).resources.entries][0] == "BIG/1/0"  # walked first
+    rows = {(item.type, item.name): item for item in report.resources}
+    assert rows[("RCDATA", "2")].kind == "PE image"
+    assert rows[("BIG", "1")].kind == "high entropy" and rows[("BIG", "1")].entropy == 8.0
+    assert all(item.entropy > 0.0 for item in report.resources)  # no resource is left without its entropy
+    detail = next(item.detail for item in report.anomalies if item.name == "embedded_pe_in_resource")
+    assert detail == f"resource RCDATA/2/1033 ({len(inner)} bytes) holds a PE image"
+    assert "BIG/1/0" in next(item.detail for item in report.anomalies if item.name == "high_entropy_resource")
+    _, pe = _views(data)
+    adapter.apply_report(pe, report)
+    address = report.image_base + rows[("RCDATA", "2")].rva
+    assert [tag.data for tag in pe.get_tags_at(address)] == ["resource RCDATA/2/1033: PE image"]
+
+
 def test_high_entropy_sections_are_tagged_and_other_tags_are_kept():
-    data = PEBuilder(sections=[SectionSpec(b".text", b"\xc3" * 16), SectionSpec(b".pack", os.urandom(0x400), SCN_RWX)]
+    data = PEBuilder(sections=[SectionSpec(b".text", b"\xc3" * 16), SectionSpec(b".pack", noise(61, 0x400), SCN_RWX)]
                      ).build().bytes()
     report = triage(data, now=NOW)
     _, pe = _views(data)
@@ -159,7 +182,7 @@ def test_user_signature_files(tmp_path, monkeypatch):
     database, status = adapter.load_user_signatures(str(missing))
     assert database is None and "was not loaded" in status
     good = tmp_path / "userdb.txt"
-    good.write_text("[Mine]\nsignature = 60 BE\n[Bad]\nsignature = ZZ\n", encoding="utf-8")
+    good.write_text("[Mine]\nsignature = B8 4D\n[Bad]\nsignature = ZZ\n", encoding="utf-8")
     database, status = adapter.load_user_signatures(str(good))
     assert [item.name for item in database.signatures] == ["Mine"]
     assert status.startswith("1 user signature(s) from userdb.txt (1 skipped")
@@ -181,9 +204,9 @@ def test_user_signature_files(tmp_path, monkeypatch):
 
 def test_run_triage_with_a_signature_file(tmp_path):
     path = tmp_path / "sigs.json"
-    path.write_text(json.dumps({"signatures": [{"name": "Stub", "entry": "60 BE", "category": "packer"}]}),
+    path.write_text(json.dumps({"signatures": [{"name": "Stub", "entry": "B8 4D", "category": "packer"}]}),
                     encoding="utf-8")
-    data = PEBuilder(sections=[SectionSpec(b".text", UPX_STUB)]).build().bytes()
+    data = PEBuilder(sections=[SectionSpec(b".text", STUB)]).build().bytes()
     _, pe = _views(data)
     report, _ = adapter.run_triage(pe, now=NOW, signature_file=str(path))
     assert any(item.name == "Stub" for item in report.detections)

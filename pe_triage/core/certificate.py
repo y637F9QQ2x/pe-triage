@@ -35,6 +35,24 @@ WIN_CERT_TYPE_TS_STACK_SIGNED = 0x0004
 #: Entries read at most.
 MAX_CERTIFICATES = 16
 _HEADER = struct.Struct("<IHH")
+#: Bytes copied and checked per step when looking for non-zero data (an entry can be as large as the file).
+_ZERO_SCAN = 1 << 20
+
+
+def _any_nonzero(view: memoryview, start: int, end: int) -> bool:
+    """True when ``view[start:end]`` holds a non-zero byte; checked 1 MiB at a time.
+
+    The range is clamped like :meth:`ByteReader.read_upto` reads it: nothing
+    before offset 0 is read, and the end is clamped to the buffer.
+    """
+    if start < 0:
+        return False  # read_upto reads nothing at a negative offset
+    end = min(end, len(view))
+    for low in range(start, end, _ZERO_SCAN):
+        chunk = bytes(view[low:min(end, low + _ZERO_SCAN)])
+        if chunk.count(0) != len(chunk):
+            return True
+    return False
 
 
 def der_length(data: bytes) -> Optional[int]:
@@ -94,17 +112,19 @@ def parse_certificates(reader: ByteReader, offset: int, size: int) -> Certificat
         if position + length > end:
             problems.append(f"certificate entry at {position:#x} ({length} bytes) runs past the directory")
             length = end - position
-        body = reader.read_upto(position + _HEADER.size, length - _HEADER.size)
-        der = der_length(body[:8]) if kind == WIN_CERT_TYPE_PKCS_SIGNED_DATA else None
+        # the body is not copied: position + length <= end <= len(reader), so it is exactly body_length bytes
+        body_start = position + _HEADER.size
+        body_length = length - _HEADER.size
+        head = reader.read_upto(body_start, min(8, body_length))
+        der = der_length(head) if kind == WIN_CERT_TYPE_PKCS_SIGNED_DATA else None
         trailing = 0
         nonzero = False
         if der is not None:
-            if der > len(body):
-                problems.append(f"the PKCS#7 data at {position:#x} claims {der} bytes but the entry holds {len(body)}")
+            if der > body_length:
+                problems.append(f"the PKCS#7 data at {position:#x} claims {der} bytes but the entry holds {body_length}")
             else:
-                tail = body[der:]
-                trailing = len(tail)
-                nonzero = any(tail)
+                trailing = body_length - der
+                nonzero = _any_nonzero(reader.view, body_start + der, body_start + body_length)
         if revision not in (WIN_CERT_REVISION_1_0, WIN_CERT_REVISION_2_0):
             problems.append(f"certificate entry at {position:#x} has revision {revision:#06x}")
         if kind not in (WIN_CERT_TYPE_X509, WIN_CERT_TYPE_PKCS_SIGNED_DATA, WIN_CERT_TYPE_TS_STACK_SIGNED):
@@ -112,7 +132,7 @@ def parse_certificates(reader: ByteReader, offset: int, size: int) -> Certificat
         entries.append(CertificateEntry(position, length, revision, kind, der, trailing, nonzero))
         position += (length + 7) & ~7
     slack = max(0, end - position)
-    tail = reader.read_upto(position, slack) if slack else b""
+    slack_nonzero = _any_nonzero(reader.view, position, position + slack) if slack else False
     if len(entries) >= MAX_CERTIFICATES and slack:
         problems.append(f"more than {MAX_CERTIFICATES} certificate entries; the rest are ignored")
-    return CertificateTable(offset, size, tuple(entries), tuple(problems), slack, any(tail))
+    return CertificateTable(offset, size, tuple(entries), tuple(problems), slack, slack_nonzero)

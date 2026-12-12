@@ -45,7 +45,8 @@ from pe_triage.core.serialize import (
     state_from_json,
     state_to_json,
 )
-from pe_triage.core.signatures import BytePattern, detect_packer_compiler
+from pe_triage.core.patterns import BytePattern
+from pe_triage.core.signatures import detect_packer_compiler
 from pe_triage.core.tls import find_tls_callbacks, parse_tls_directory
 
 SEED = 42
@@ -63,7 +64,7 @@ def _corpus() -> List[BuiltPE]:
         PEBuilder(pe32_plus=True, dll=True, imports=[("mscoree.dll", ["_CorDllMain"]), ("USER32.dll", ["MessageBoxW"])],
                   tls_callbacks=[0x1000], clr=True, repro=True).build(),
         PEBuilder(sections=[SectionSpec(b"UPX0", b"", SCN_RWX, virtual_size=0x3000, raw_size=0),
-                            SectionSpec(b"UPX1", b"\x60\xbe\x00\x10\x40\x00\x8d\xbe" + bytes(range(200)), SCN_RWX),
+                            SectionSpec(b"UPX1", b"\xb8MYPK\x50\xc3\x90" + bytes(range(200)), SCN_RWX),
                             SectionSpec(b"/4", b"dbg", SCN_DATA), SectionSpec(b".bss", b"", SCN_BSS, virtual_size=0x100,
                                                                                  raw_size=0)],
                   entry=(1, 0), imports=[("KERNEL32.dll", ["ExitProcess"])], symbol_table=(1, b"\x00" * 18 + strings)).build(),
@@ -433,7 +434,7 @@ def test_fuzz_version_info_manifests_and_signature_files():
 
     rng = random.Random(SEED + 12)
     base = version_info_blob([("CompanyName", "Example"), ("OriginalFilename", "x.exe")])
-    for iteration in range(1500):
+    for iteration in range(2000):
         data = bytearray(base)
         for _ in range(rng.randint(1, 6)):
             position = rng.randrange(len(data))
@@ -444,13 +445,53 @@ def test_fuzz_version_info_manifests_and_signature_files():
         assert len(info.strings) <= 64
         _guard(iteration, lambda: manifest_execution_level(bytes(data)))
     pieces = ["[", "]", "name", "signature", " = ", "ep_only", "true", "\n", "60", "??", "?0", "ZZ", "{", "}", '"', ";"]
-    for iteration in range(1500):
+    for iteration in range(2000):
         text = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 40)))
         try:
             database = _guard(iteration, lambda: parse_user_database(text))
         except ParseError:
             continue
         assert all(signature.name for signature in database.signatures)
+
+
+def _manifest_mutation(rng: random.Random, base: bytes) -> bytes:
+    data = bytearray(base)
+    for _ in range(rng.randint(1, 4)):
+        choice = rng.randrange(6)
+        if choice == 0 and data:  # bit flips
+            for _ in range(rng.randint(1, 8)):
+                position = rng.randrange(len(data))
+                data[position] ^= 1 << rng.randrange(8)
+        elif choice == 1 and data:  # truncation
+            del data[rng.randrange(len(data)):]
+        elif choice == 2:  # every '>' removed: the elements never end
+            data = bytearray(bytes(data).replace(b">", b" "))
+        elif choice == 3:  # repeated element names
+            position = rng.randrange(len(data) + 1)
+            data[position:position] = b"requestedExecutionLevel " * rng.randint(1, 400)
+        elif choice == 4:  # attributes in odd places
+            position = rng.randrange(len(data) + 1)
+            data[position:position] = rng.choice((b"level='x'", b"uiAccess=\"true\"", b"Level", b"=", b"'", b"<"))
+        else:  # random bytes
+            position = rng.randrange(len(data) + 1)
+            data[position:position] = bytes(rng.getrandbits(8) for _ in range(rng.randint(1, 32)))
+    return bytes(data)
+
+
+def test_fuzz_manifest_execution_levels():
+    from pe_triage.core.resources import MAX_MANIFEST, manifest_execution_level
+
+    rng = random.Random(SEED + 14)
+    skeleton = manifest_blob("highestAvailable", "true")
+    crafted = b"requestedExecutionLevel " * (MAX_MANIFEST // 24)
+    for iteration in range(2500):
+        base = crafted if iteration % 250 == 0 else skeleton
+        data = _manifest_mutation(rng, base)
+        if rng.random() < 0.4:  # the UTF-16 form Windows also accepts
+            data = b"\xff\xfe" + data.decode("latin-1").encode("utf-16-le")
+        level, access = _guard(iteration, lambda: manifest_execution_level(data))
+        assert isinstance(level, str) and level.isalpha() or level == ""
+        assert access == access.lower()
 
 
 def test_fuzz_certificates_and_overlays():

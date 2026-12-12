@@ -21,7 +21,6 @@ from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 
 from .anomalies import SCORE_FORMULA
 from .report import TriageReport
-from .richdb import msvc_release_for_build, product_name, tool_kind
 from .signatures import (
     CATEGORY_BUNDLER,
     CATEGORY_COMPILER,
@@ -204,7 +203,7 @@ def _overview(report: TriageReport, escape: Callable[[str], str], where: _Addres
         ["Image base", _hex(report.image_base)],
         ["Entry point", entry],
         ["Timestamp", report.timestamp_text],
-        ["Linker version", report.linker_version],
+        ["Linker version", escape(report.linker_version)],  # a stored report can hold any short string
         ["Checksum", checksum],
         ["Imports", imports],
         ["Imphash", report.imphash or "(no imports)"],
@@ -315,7 +314,7 @@ def render_markdown(report: TriageReport, view: Optional[ViewContext] = None) ->
         )
         lines += ["", CONFIDENCE_NOTE]
     else:
-        lines.append("No packer, protector, compiler, installer or bundler signature matched.")
+        lines.append("No packer, protector, compiler, installer, bundler or user signature matched.")
     lines += ["", "## Anomalies", ""]
     if report.anomalies:
         lines += _table(
@@ -355,10 +354,8 @@ def render_markdown(report: TriageReport, view: Optional[ViewContext] = None) ->
                      f"Rich header hash {rich.richhash}.{padding}")
         lines.append("")
         lines += _table(
-            ["Product id", "Tool", "Kind", "Build", "Release", "Count"],
-            [[_hex(entry.tool_id), product_name(entry.tool_id), tool_kind(entry.tool_id), str(entry.version),
-              msvc_release_for_build(entry.tool_id, entry.version) or "-", str(entry.count)]
-             for entry in rich.entries],
+            ["Product id", "Build", "Count"],
+            [[_hex(entry.tool_id), str(entry.version), str(entry.count)] for entry in rich.entries],
         )
     lines += ["", "## TLS callbacks", ""]
     if report.tls_callbacks:
@@ -395,7 +392,7 @@ def render_text(report: TriageReport, view: Optional[ViewContext] = None) -> str
     lines.append("Anomalies:")
     if report.anomalies:
         for item in report.anomalies:
-            lines.append(f"  [{item.severity}] {item.name}: {plain_escape(item.detail)}")
+            lines.append(f"  [{item.severity}] {plain_escape(item.name)}: {plain_escape(item.detail)}")
         lines.append(f"  (anomaly score: {SCORE_FORMULA})")
     else:
         lines.append("  none")
@@ -410,14 +407,12 @@ def render_text(report: TriageReport, view: Optional[ViewContext] = None) -> str
     for item in report.resources:
         if item.kind:
             lines.append(f"Resource {plain_escape(item.type)}/{plain_escape(item.name)}/{item.language}: "
-                         f"{item.size} bytes, {item.kind}")
+                         f"{item.size} bytes, {plain_escape(item.kind)}")
     if report.rich is not None:
         lines.append(f"Rich header: key {_hex(report.rich.key)}, checksum "
                      f"{'valid' if report.rich.checksum_valid else 'invalid'}, {len(report.rich.entries)} entries")
         for entry in report.rich.entries:
-            release = msvc_release_for_build(entry.tool_id, entry.version)
-            lines.append(f"  {product_name(entry.tool_id)} build {entry.version} x{entry.count}"
-                         + (f" ({release})" if release else ""))
+            lines.append(f"  product id {_hex(entry.tool_id)} build {entry.version} x{entry.count}")
     if report.tls_callbacks:
         lines.append("TLS callbacks: " + "; ".join(_tls_rows(report, where, plain_escape)))
     if view is not None:

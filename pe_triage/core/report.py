@@ -11,11 +11,11 @@ from .anomalies import DEFAULT_ENTROPY_THRESHOLD, Anomaly, anomaly_score, overla
 from .certificate import parse_certificates
 from .checksum import checksum_field_offset, compute_pe_checksum
 from .clr import clr_flag_names
-from .entropy import range_entropies
+from .entropy import range_entropies, span_entropies
 from .entry import follow_entry
 from .errors import ParseError
 from .imphash import compute_imphash
-from .overlay import OverlayInfo, classify_overlay, find_embedded_pe
+from .overlay import OverlayInfo, classify_overlay, resource_holds_pe
 from .pe_parser import (
     DLL_CHARACTERISTICS,
     FILE_CHARACTERISTICS,
@@ -48,8 +48,6 @@ __all__ = [
 REPORT_SCHEMA = 2
 #: Resources listed in a report at most (the largest ones).
 MAX_REPORTED_RESOURCES = 64
-#: Resource bytes whose entropy is computed for the report at most.
-MAX_RESOURCE_ENTROPY = 64 * 1024 * 1024
 
 Progress = Callable[[str], None]
 
@@ -242,7 +240,8 @@ def _key(value: object) -> str:
     return value if isinstance(value, str) else str(value)
 
 
-def _resources(pe, view: memoryview, threshold: float) -> Tuple[Tuple[ResourceSummary, ...], Tuple[Tuple[str, str], ...], str]:
+def _resources(pe, view: memoryview, threshold: float, poll: Optional[Callable[[], None]] = None,
+               ) -> Tuple[Tuple[ResourceSummary, ...], Tuple[Tuple[str, str], ...], str]:
     tree = pe.resources
     if tree is None:
         return (), (), ""
@@ -256,18 +255,16 @@ def _resources(pe, view: memoryview, threshold: float) -> Tuple[Tuple[ResourceSu
             level = manifest_execution_level(bytes(view[entry.offset:entry.offset + min(entry.size, 0x10000)]))[0]
     largest = sorted((entry for entry in tree.entries if entry.offset is not None), key=lambda item: -item.size)
     chosen = largest[:MAX_REPORTED_RESOURCES]
-    budget = MAX_RESOURCE_ENTROPY
     spans = []
     for entry in chosen:
-        size = max(0, min(entry.size, len(view) - entry.offset, budget))  # type: ignore[operator]
-        budget -= size
+        size = max(0, min(entry.size, len(view) - entry.offset))  # type: ignore[operator]
         spans.append((entry.offset, entry.offset + size))  # type: ignore[operator]
-    values, _ = range_entropies(view, spans) if spans else ([], 0.0)
+    # every listed resource gets its entropy; only the bytes of the listed resources are counted
+    values = span_entropies(view, spans, poll) if spans else []
     summaries = []
     for entry, value, (start, end) in zip(chosen, values, spans):
-        head = bytes(view[start:min(end, start + 0x200)])
         kind = ""
-        if find_embedded_pe(head, 0x200) is not None:
+        if resource_holds_pe(view, entry.offset, entry.size):  # type: ignore[arg-type]  # as embedded_pe_in_resource
             kind = "PE image"
         elif end > start and value >= threshold and (isinstance(entry.type, str) or entry.type == RT_RCDATA):
             kind = "high entropy"
@@ -293,14 +290,24 @@ def triage(
     report whose ``error`` says why.  ``now`` (seconds since 1970, UTC) is
     the reference time for timestamp checks and is stored as the triage time
     (default: the current time).  ``progress`` is called with a short phase
-    description before each step; an exception it raises (for example to
-    cancel) propagates to the caller.  ``user_signatures`` adds a user
-    signature database; ``user_signature_status`` and ``tool_version`` are
-    stored in the report as context.
+    description before each step and again, with the same description, for
+    every MiB of data the long phases count or search; an exception it
+    raises (for example to cancel) propagates to the caller.
+    ``user_signatures`` adds a user signature database;
+    ``user_signature_status`` and ``tool_version`` are stored in the report
+    as context.
     """
+    phase = [""]
+
     def step(message: str) -> None:
+        phase[0] = message
         if progress is not None:
             progress(message)
+
+    def repeat() -> None:
+        step(phase[0])
+
+    poll: Optional[Callable[[], None]] = repeat if progress is not None else None
 
     moment = int(time.time()) if now is None else int(now)
     view = ByteReader(data).view
@@ -318,7 +325,8 @@ def triage(
     except ParseError as exc:
         return TriageReport(error=str(exc), **base)  # type: ignore[arg-type]
     step("computing section entropy")
-    entropies, file_entropy = range_entropies(content, [pe.section_raw_range(section) for section in pe.sections])
+    entropies, file_entropy = range_entropies(content, [pe.section_raw_range(section) for section in pe.sections],
+                                              poll)
     try:
         computed: Optional[int] = compute_pe_checksum(content, checksum_field_offset(pe.e_lfanew))
     except ParseError:
@@ -334,14 +342,16 @@ def triage(
         tls = parse_tls_directory(content, pe)
     except ParseError:
         tls = None
-    resources, version_info, manifest_level = _resources(pe, view, float(entropy_threshold))
+    resources, version_info, manifest_level = _resources(pe, view, float(entropy_threshold), poll)
     chain = follow_entry(pe, content)
     overlay = classify_overlay(content, pe.overlay_offset) if pe.overlay_offset is not None else OverlayInfo()
     step("matching packer and compiler signatures")
-    detections = detect_packer_compiler(pe, content, user_signatures=user_signatures, chain=chain, overlay=overlay)
+    detections = detect_packer_compiler(pe, content, user_signatures=user_signatures, chain=chain, overlay=overlay,
+                                        poll=poll)
     step("scoring anomalies")
     anomalies = score_anomalies(pe, content, moment, entropy_threshold, section_entropies=entropies,
-                                computed_checksum=computed, file_name=str(name), chain=chain, overlay=overlay)
+                                computed_checksum=computed, file_name=str(name), chain=chain, overlay=overlay,
+                                poll=poll)
     breakdown = overlay_breakdown(pe, content, overlay)
     certificates: Tuple[CertificateSummary, ...] = ()
     if pe.certificate is not None:

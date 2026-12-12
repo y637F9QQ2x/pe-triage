@@ -1,9 +1,11 @@
 """Minimal stand-in for the Binary Ninja Python API, used only by the tests.
 
 Only the names PE Triage touches (plus the enums the test contract asks for)
-exist here.  Signatures and enum values are copied from the Binary Ninja 6.0
-Python API; ``tests/test_api_conformance.py`` checks them against a local
-installation when one is available.  State that tests inspect (registered
+exist here.  Their names, signatures and enum values mirror the Binary Ninja
+6.0 Python API (published by Vector 35 Inc. under the MIT License) so that the
+plugin can be tested without it; the code is a minimal stand-in written for
+these tests.  ``tests/test_api_conformance.py`` checks the interface against a
+local installation when one is available.  State that tests inspect (registered
 commands, log lines, message boxes, reports) is recorded on module-level
 lists and classes; call :func:`_reset` between tests.
 """
@@ -394,6 +396,8 @@ class BackgroundTaskThread(BackgroundTask):
 
 RESPONSES: Dict[str, List[Any]] = {}
 PROMPTS: List[Tuple[str, str]] = []
+#: The default file names save dialogs were opened with (in order).
+SAVE_DEFAULTS: List[str] = []
 MESSAGES: List[Tuple[str, str, Any]] = []
 REPORTS: List[Tuple[str, str, str]] = []
 
@@ -413,6 +417,7 @@ def get_open_filename_input(prompt: str, ext: str = "") -> Optional[str]:
 
 
 def get_save_filename_input(prompt: str, ext: str = "", default_name: str = "") -> Optional[str]:
+    SAVE_DEFAULTS.append(default_name)
     return _answer("save_filename", prompt)
 
 
@@ -848,6 +853,7 @@ def _reset() -> None:
     LOG.clear()
     RESPONSES.clear()
     PROMPTS.clear()
+    SAVE_DEFAULTS.clear()
     MESSAGES.clear()
     REPORTS.clear()
     Settings._reset()

@@ -368,7 +368,7 @@ def load_user_signatures(path: str) -> Tuple[Optional[UserDatabase], str]:
     """The user signature database at ``path`` and a status line; ``(None, "")`` when no path is set.
 
     Problems are reported in the status (and logged), never raised: triage
-    then runs with the built-in signatures only.
+    then runs with the built-in identifiers only.
     """
     path = (path or "").strip()
     if not path:

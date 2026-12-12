@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import os
+import random
 import struct
 
 import pytest
 
+from noise import noise as make_noise
 from pe_builder import (
     SCN_CODE,
     SCN_DATA,
@@ -213,14 +214,13 @@ def test_drivers_need_a_checksum():
 
 
 def test_timestamps_older_than_the_toolchain():
-    data = _clean(rich=RICH_2019, timestamp=0x43000000).build().bytes()  # 2005, but linked by VS2019 16.11
+    data = _clean(rich=RICH_2019, timestamp=0x43000000).build().bytes()  # 2005, but linker 14.29 (2021)
     detail = _get(_score(data), "timestamp_predates_toolchain").detail
-    assert "Linker1400 build 30133" in detail and "2021-05-01" in detail
+    assert "older than linker version 14.29, released 2021-05-01" in detail
     assert "timestamp_predates_toolchain" not in _names(_score(_clean(rich=RICH_2019).build().bytes()))
+    # only images with a Rich header (written by Microsoft's linker) are dated
     no_rich = _clean(timestamp=0x43000000).build().bytes()
     assert "timestamp_predates_toolchain" not in _names(_score(no_rich))
-    header_only = _clean(rich=[(0x105, 30133, 3)], timestamp=0x43000000, linker=(14, 29)).build().bytes()
-    assert "linker version 14.29" in _get(_score(header_only), "timestamp_predates_toolchain").detail
     unknown = _clean(rich=[(0x105, 30133, 3)], timestamp=0x43000000, linker=(48, 0)).build().bytes()
     assert "timestamp_predates_toolchain" not in _names(_score(unknown))
 
@@ -239,7 +239,7 @@ def test_export_and_resource_timestamps():
 # -- imports ---------------------------------------------------------------------
 
 def test_delay_imports_count_for_the_import_heuristics():
-    noise = os.urandom(0x2000)
+    noise = make_noise(242, 0x2000)
     sections = [SectionSpec(b".text", b"\xc3" * 64), SectionSpec(b".packed", noise, SCN_CODE)]
     packed = _clean(imports=[("KERNEL32.dll", ["ExitProcess"])], sections=sections).build().bytes()
     assert "few_imports_high_entropy" in _names(_score(packed))
@@ -254,7 +254,7 @@ def test_delay_imports_count_for_the_import_heuristics():
 
 
 def test_resource_sections_do_not_count_as_packed_code():
-    noise = os.urandom(0x2000)
+    noise = make_noise(257, 0x2000)
     data = _clean(imports=[("KERNEL32.dll", ["ExitProcess"])], resources=[(10, 1, 1033, noise)]).build().bytes()
     found = _score(data)
     assert "few_imports_high_entropy" not in _names(found)
@@ -267,10 +267,12 @@ def test_overlay_types_and_embedded_images():
     found = _score(_clean(overlay=PEBuilder().build().bytes()).build().bytes())
     assert "PE image" in _get(found, "overlay").detail
     assert _get(found, "overlay_contains_pe").severity == "high"
-    zipped = _score(_clean(overlay=b"PK\x03\x04" + os.urandom(64)).build().bytes())
+    zipped = _score(_clean(overlay=b"PK\x03\x04" + make_noise(270, 64)).build().bytes())
     assert "ZIP archive" in _get(zipped, "overlay").detail and "overlay_contains_pe" not in _names(zipped)
-    debug = _score(_clean(overlay=b"FB09" + b"\x00" * 64).build().bytes())
-    assert "overlay" not in _names(debug)
+    debug = _score(_clean(overlay=b"NB09" + b"\x00" * 64).build().bytes())
+    assert "overlay" not in _names(debug)  # CodeView debug information
+    td32 = _score(_clean(overlay=b"FB09" + b"\x00" * 64).build().bytes())
+    assert "overlay" in _names(td32)  # Borland TD32 debug information is not recognised (no public source)
 
 
 def test_debug_data_after_the_sections_is_not_overlay():
@@ -306,6 +308,45 @@ def test_cert_alignment_padding_is_not_overlay():
     assert "overlay" not in _names(_score(built.bytes()))
 
 
+def test_overlay_entropy_is_that_of_the_joined_unexplained_pieces():
+    from pe_triage.core.anomalies import overlay_breakdown
+    from pe_triage.core.entropy import region_entropy
+
+    strings = struct.pack("<I", 8) + b"abcd"
+    for seed in range(8):
+        rng = random.Random(seed)
+        overlay = make_noise(9000 + seed, rng.randint(1, 3000)) + bytes(rng.randint(0, 600))
+        after = make_noise(9100 + seed, rng.randint(1, 2000))
+        built = _clean(symbol_table=(1, b"\x00" * 18 + strings), overlay=overlay,
+                       certificate=win_certificate(32)).build()
+        data = built.bytes() + after  # data after the certificate: the overlay is split into two pieces
+        pieces = overlay_breakdown(parse_pe(data), data).pieces
+        assert len(pieces) == 2
+        joined = b"".join(data[low:high] for low, high in pieces)
+        detail = _get(_score(data), "overlay").detail
+        assert f"(entropy {region_entropy(joined, 0, len(joined)):.2f}" in detail, seed
+        assert "besides the certificate table and the COFF symbol table" in detail
+
+
+def test_overlay_entropy_copies_no_large_buffers(monkeypatch):
+    from pe_triage.core.reader import ByteReader
+
+    overlay = bytes(range(256)) * (3 * 4096)  # 3 MiB
+    data = _clean(overlay=overlay, certificate=win_certificate(32)).build().bytes() + b"tail" * 4
+    pe = parse_pe(data)
+    sizes = []
+    real = ByteReader.read_upto
+
+    def spy(self, offset, size):
+        sizes.append(size)
+        return real(self, offset, size)
+
+    monkeypatch.setattr(ByteReader, "read_upto", spy)
+    found = score_anomalies(pe, data, now=NOW)
+    assert "(entropy 8.00" in _get(found, "overlay").detail
+    assert max(sizes, default=0) <= 1 << 20  # the pieces are counted in place, never joined
+
+
 # -- TLS -------------------------------------------------------------------------
 
 def test_tls_directory_fields():
@@ -337,13 +378,12 @@ def test_tls_callback_placement():
 # -- Rich header -------------------------------------------------------------------
 
 def test_rich_header_consistency():
-    found = _score(_clean(rich=RICH_2019, linker=(14, 16)).build().bytes())
-    assert "linker 14.29" in _get(found, "rich_linker_mismatch").detail
-    found = _score(_clean(rich=[(0x102, 65000, 1)], linker=(12, 0)).build().bytes())
-    assert "linker 14.x" in _get(found, "rich_linker_mismatch").detail
-    found = _score(_clean(rich=[(0x105, 30133, 3)], linker=(2, 25), timestamp=0x65000000).build().bytes())
-    assert "GNU ld, Go or Borland" in _get(found, "rich_linker_mismatch").detail
+    for linker in ((2, 25), (3, 0)):
+        found = _score(_clean(rich=[(0x105, 30133, 3)], linker=linker, timestamp=0x65000000).build().bytes())
+        assert "as GNU ld or the Go linker write it" in _get(found, "rich_linker_mismatch").detail
     assert "rich_linker_mismatch" not in _names(_score(_clean(rich=[(0x105, 30133, 3)]).build().bytes()))
+    # Rich product ids are not interpreted (no public table), so their linker versions are not compared
+    assert "rich_linker_mismatch" not in _names(_score(_clean(rich=RICH_2019, linker=(14, 16)).build().bytes()))
 
 
 def test_rich_padding_and_stripped_headers():
@@ -360,7 +400,7 @@ def test_rich_padding_and_stripped_headers():
 # -- CLR --------------------------------------------------------------------------
 
 def test_a_fake_clr_directory_does_not_hide_packing():
-    noise = os.urandom(0x2000)
+    noise = make_noise(363, 0x2000)
     sections = [SectionSpec(b".text", noise, SCN_CODE)]
     imports = [("KERNEL32.dll", ["LoadLibraryA", "GetProcAddress"])]
     plain = _score(_clean(sections=sections, imports=imports).build().bytes())
@@ -404,13 +444,20 @@ def test_export_checks():
     assert "export_table_malformed" in _names(_score(built.bytes()))
 
 
+def test_export_name_mismatch_names_only_the_file_on_every_os():
+    data = _clean(dll=True, exports=["Run"], export_name="real.dll").build().bytes()
+    for path in ("C:\\dir\\other.dll", "/srv/samples/other.dll", "other.dll"):
+        detail = _get(_score(data, file_name=path), "export_name_mismatch").detail
+        assert detail.endswith("the file is 'other.dll'"), path
+
+
 # -- resources --------------------------------------------------------------------------
 
 def test_resource_checks():
     embedded = PEBuilder().build().bytes()
     found = _score(_clean(resources=[(10, 101, 1033, embedded)]).build().bytes())
     assert "RCDATA/101/1033" in _get(found, "embedded_pe_in_resource").detail
-    noise = os.urandom(8192)
+    noise = make_noise(413, 8192)
     found = _score(_clean(resources=[("BLOB", 1, 0, noise), (3, 1, 1033, noise)]).build().bytes())
     detail = _get(found, "high_entropy_resource").detail
     assert detail.startswith("1 RCDATA or custom resource(s)") and "BLOB/1/0" in detail
@@ -478,11 +525,11 @@ def test_load_configuration_checks():
 
 # -- UPX ------------------------------------------------------------------------------------
 
-def test_upx_modified():
-    stub = bytes.fromhex("60be00104000 8dbe00f0ffff".replace(" ", "")) + b"\x90" * 32
+def test_upx_pack_header_is_not_checked():
+    # the UPX! pack header is described only in UPX's own source code, so it is not decoded or verified
     data = _clean(sections=[SectionSpec(b"UPX0", b"", SCN_RWX, virtual_size=0x4000, raw_size=0),
-                            SectionSpec(b"UPX1", stub, SCN_RWX)], entry=(1, 0)).build().bytes()
-    assert "pack header is missing" in _get(_score(data), "upx_modified").detail
+                            SectionSpec(b"UPX1", b"\xc3" + b"\x90" * 32, SCN_RWX)], entry=(1, 0)).build().bytes()
+    assert not any(name.startswith("upx") for name in _names(_score(data)))
 
 
 def test_section_entropies_of():

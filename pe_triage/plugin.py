@@ -9,7 +9,8 @@ from __future__ import annotations
 import functools
 import json
 import os
-import tempfile
+import stat
+import threading
 import time
 import traceback
 from dataclasses import dataclass
@@ -52,6 +53,10 @@ __all__ = [
 ]
 
 _REGISTERED = False
+
+#: Views (by :func:`_view_key`) with a triage run in progress, so two runs never annotate one view at once.
+_IN_FLIGHT: set = set()
+_IN_FLIGHT_LOCK = threading.Lock()
 
 GROUP = "pe_triage"
 TITLE = "PE Triage"
@@ -99,9 +104,10 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
     )),
     ("pe_triage.signatureFile", _setting(
         "User signature file", "string", "",
-        "Optional PEiD userdb.txt or PE Triage JSON signature file whose signatures are checked in addition to "
-        "the built-in ones. Leave empty to use only the built-in signatures. A file that cannot be loaded is "
-        "reported in a message box when you run Triage file.",
+        "Optional PEiD-style userdb.txt or PE Triage JSON signature file whose signatures are checked in addition "
+        "to the built-in identifiers (no packer or protector byte signatures are built in). Leave empty to use only "
+        "the built-in identifiers. A file that cannot be loaded is reported in a message box when you run Triage "
+        "file.",
         uiSelectionAction="file",
     )),
     ("pe_triage.runOnOpen", _setting(
@@ -192,7 +198,7 @@ def _warning(message: str, dialog: bool = True) -> None:
 
 
 def _signature_warning(status: str) -> str:
-    return (f"The {status[0].lower()}{status[1:]}.\n\nTriage used only the built-in signatures. Check the setting "
+    return (f"The {status[0].lower()}{status[1:]}.\n\nTriage used only the built-in identifiers. Check the setting "
             "'User signature file' (pe_triage.signatureFile).")
 
 
@@ -211,14 +217,44 @@ def _confirm(question: str) -> bool:
     return answer == MessageBoxButtonResult.YesButton
 
 
-class TriageTask(BackgroundTaskThread):
-    """Cancellable background triage of one view; failures are logged and, for manual runs, shown."""
+def _view_key(bv: Any) -> Any:
+    """What identifies the binary behind ``bv`` (its file session; all views of one file share it)."""
+    try:
+        file = getattr(bv, "file", None)
+        session = getattr(file, "session_id", None)
+    except Exception:
+        file, session = None, None
+    if session is not None:
+        return ("session", session)
+    return ("object", id(file if file is not None else bv))
 
-    def __init__(self, bv: Any, config: Config, show: bool = True) -> None:
+
+def _claim(key: Any) -> bool:
+    """Mark a triage run of ``key`` as in progress; False when one already is."""
+    with _IN_FLIGHT_LOCK:
+        if key in _IN_FLIGHT:
+            return False
+        _IN_FLIGHT.add(key)
+        return True
+
+
+def _release(key: Any) -> None:
+    with _IN_FLIGHT_LOCK:
+        _IN_FLIGHT.discard(key)
+
+
+class TriageTask(BackgroundTaskThread):
+    """Cancellable background triage of one view; failures are logged and, for manual runs, shown.
+
+    ``key`` is the in-progress claim (see :func:`_claim`) the run releases when it ends.
+    """
+
+    def __init__(self, bv: Any, config: Config, show: bool = True, key: Any = None) -> None:
         super().__init__("PE Triage: starting", True)
         self.bv = bv
         self.config = config
         self.show = show
+        self.key = key
         self.report: Optional[TriageReport] = None
         self.error: Optional[str] = None
         #: Why the user signature file was not loaded ("" when it was, or when none is set).
@@ -230,6 +266,13 @@ class TriageTask(BackgroundTaskThread):
             raise _Cancelled()
 
     def run(self) -> None:
+        try:
+            self._run()
+        finally:
+            if self.key is not None:
+                _release(self.key)
+
+    def _run(self) -> None:
         try:
             signatures = adapter.load_user_signatures(self.config.signature_file)
             if signatures[0] is None and signatures[1]:
@@ -302,11 +345,29 @@ def _has_report(bv: Any) -> bool:
 # commands
 # ---------------------------------------------------------------------------
 
-def cmd_triage(bv: Any) -> TriageTask:
-    """Triage the file behind the view and show the report."""
-    task = TriageTask(bv, read_config(), show=True)
-    task.start()
+def _start_triage(bv: Any, config: Config, show: bool, key: Any) -> TriageTask:
+    """Start a triage run that holds the claim ``key`` (released here if the run does not start)."""
+    try:
+        task = TriageTask(bv, config, show=show, key=key)
+        task.start()
+    except BaseException:
+        _release(key)
+        raise
     return task
+
+
+def cmd_triage(bv: Any) -> Optional[TriageTask]:
+    """Triage the file behind the view and show the report (not while a run for the same binary is going on)."""
+    key = _view_key(bv)
+    if not _claim(key):
+        _notice("PE Triage is already running for this binary.")
+        return None
+    try:
+        config = read_config()
+    except BaseException:
+        _release(key)
+        raise
+    return _start_triage(bv, config, True, key)
 
 
 def _stored_report(bv: Any) -> Optional[TriageReport]:
@@ -332,33 +393,32 @@ def cmd_show_report(bv: Any) -> Optional[TriageReport]:
     return report
 
 
-def _atomic_write(path: str, text: str) -> None:
-    directory = os.path.dirname(os.path.abspath(path))
-    handle, temporary = tempfile.mkstemp(prefix=".pe-triage-", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
+def _write_text(path: str, text: str) -> None:
+    """Write ``text`` to ``path`` as UTF-8 with LF line ends (the file gets the usual permissions)."""
+    with open(path, "w", encoding="utf-8", newline="\n") as stream:
+        stream.write(text)
+
+
+def _default_name(name: str, suffix: str) -> str:
+    """The file name the save dialog suggests: the base name of the stored ``name`` (which comes from the
+    database and is not trusted), without path parts, control or reserved characters, plus ``suffix``."""
+    base = os.path.basename(str(name).replace("\\", "/"))
+    base = "".join(char for char in base if char.isprintable() and char not in '<>:"|?*').lstrip(". ")[:128]
+    return (os.path.splitext(base)[0] or "report") + suffix
 
 
 def _export(bv: Any, prompt: str, extension: str, suffix: str, render: Callable[[TriageReport], str]) -> Optional[str]:
     report = _stored_report(bv)
     if report is None:
         return None
-    default = os.path.splitext(report.file_name or "report")[0] + suffix
+    default = _default_name(report.file_name or "report", suffix)
     path = binaryninja.get_save_filename_input(prompt, extension, default)
     if not path:
         return None
     if isinstance(path, bytes):
         path = path.decode("utf-8", "replace")
     try:
-        _atomic_write(path, render(report))
+        _write_text(path, render(report))
     except OSError as exc:
         _error(f"Could not write {path}: {exc}")
         return None
@@ -429,29 +489,59 @@ class BatchTask(BackgroundTaskThread):
         self.failure = ""
         self.result: Optional[BatchResult] = None
 
+    def _relative(self, path: str) -> str:
+        try:
+            return os.path.relpath(path, self.folder)
+        except ValueError:  # another drive (Windows)
+            return path
+
     def _files(self) -> List[str]:
+        """The files to examine, in sorted order; unreadable subfolders and the files beyond
+        :data:`MAX_BATCH_FILES` are listed as skipped, so the summary shows that it is incomplete."""
         paths: List[str] = []
-        for directory, subdirectories, files in os.walk(self.folder):
+
+        def unreadable(error: OSError) -> None:
+            self.skipped.append((self._relative(error.filename or self.folder),
+                                 f"folder not read: {error.strerror or error}"))
+
+        for directory, subdirectories, files in os.walk(self.folder, onerror=unreadable):
             subdirectories.sort()
             for name in sorted(files):
-                paths.append(os.path.join(directory, name))
+                path = os.path.join(directory, name)
                 if len(paths) >= MAX_BATCH_FILES:
+                    self.skipped.append((self._relative(path),
+                                         f"not examined: the folder holds more than {MAX_BATCH_FILES} files "
+                                         "(this and later files were skipped)"))
                     return paths
+                paths.append(path)
         return paths
 
     def _read(self, path: str, relative: str) -> Optional[bytes]:
+        limit = self.config.max_bytes
         try:
-            if os.path.getsize(path) > self.config.max_bytes:
+            info = os.stat(path)
+            if not stat.S_ISREG(info.st_mode):
+                return None  # FIFOs, devices and sockets are not PE files (opening a FIFO would block)
+            if info.st_size > limit:
                 self.skipped.append((relative, "larger than the size limit"))
                 return None
             with open(path, "rb") as handle:
                 if handle.read(2) != b"MZ":
                     return None
                 handle.seek(0)
-                return handle.read()
+                data = handle.read(limit + 1)  # bounded: the file may have grown since the size check
+            if len(data) > limit:
+                self.skipped.append((relative, "larger than the size limit"))
+                return None
+            return data
         except OSError as exc:
             self.skipped.append((relative, str(exc)))
             return None
+
+    def _poll(self, message: str) -> None:
+        """Progress callback of :func:`triage`: ends the current file's triage when the run is cancelled."""
+        if self.cancelled:
+            raise _Cancelled()
 
     def _triage_all(self) -> None:
         database, status = adapter.load_user_signatures(self.config.signature_file)
@@ -472,7 +562,11 @@ class BatchTask(BackgroundTaskThread):
             try:
                 report = triage(data, os.path.basename(path), entropy_threshold=self.config.entropy_threshold,
                                 user_signatures=database, user_signature_status=status,
-                                tool_version=adapter.__version__)
+                                tool_version=adapter.__version__, progress=self._poll)
+            except _Cancelled:  # cancelled during this file: it is not listed (before the generic handler)
+                self.cancelled_early = True
+                adapter.log("info", f"batch triage cancelled after {len(self.rows)} file(s)")
+                break
             except Exception as exc:  # one file must not end the run (MemoryError included)
                 adapter.log("error", f"triage of {path} failed:\n{traceback.format_exc()}")
                 self.skipped.append((relative, f"triage failed: {type(exc).__name__}: {exc}"))
@@ -559,7 +653,7 @@ def cmd_export_batch(bv: Any) -> Optional[str]:
         path += ".csv"
     kind = export_kind(path)
     try:
-        _atomic_write(path, render_batch(result, kind))
+        _write_text(path, render_batch(result, kind))
     except OSError as exc:
         _error(f"Could not write {path}: {exc}")
         return None
@@ -603,7 +697,10 @@ def _on_initial_analysis(bv: Any) -> None:
         config = read_config()
         if not config.run_on_open or not adapter.is_pe_view(bv) or adapter.has_state(bv):
             return
-        TriageTask(bv, config, show=False).start()
+        key = _view_key(bv)
+        if not _claim(key):
+            return  # a manual run for this binary is in progress; it stores the report
+        _start_triage(bv, config, False, key)
     except Exception as exc:
         adapter.log("warn", f"automatic triage failed to start: {exc}")
 

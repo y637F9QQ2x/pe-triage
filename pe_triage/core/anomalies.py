@@ -18,15 +18,15 @@ import os
 import time
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .certificate import WIN_CERT_TYPE_PKCS_SIGNED_DATA, parse_certificates
 from .checksum import checksum_field_offset, compute_pe_checksum
-from .entropy import range_entropies, region_entropy
+from .entropy import entropy_of_counts, histogram, range_entropies, span_entropies
 from .entry import EntryChain, follow_entry
 from .errors import ParseError
 from .loadconfig import GUARD_CF_INSTRUMENTED, XP_COMPATIBLE_SIZE
-from .overlay import OverlayInfo, classify_overlay, find_embedded_pe
+from .overlay import OverlayInfo, classify_overlay, resource_holds_pe
 from .pe_parser import (
     DIR_ARCHITECTURE,
     DIR_BASERELOC,
@@ -52,10 +52,9 @@ from .pe_parser import (
 from .reader import Buffer, ByteReader
 from .resources import RT_MANIFEST, RT_RCDATA, RT_VERSION, manifest_execution_level, parse_version_info
 from .rich_header import RichHeader, parse_rich_header
-from .richdb import linker_version_of, product_name, toolset_release_date
-from .signatures import upx_info
 from .timefmt import format_date, format_timestamp
 from .tls import TlsDirectory, parse_tls_directory
+from .toolsets import toolset_release_date
 
 __all__ = [
     "SEVERITY_INFO",
@@ -102,14 +101,10 @@ PE_EPOCH = 725846400
 FUTURE_GRACE = 86400
 #: Timestamps up to this long before a toolset's release are tolerated (previews).
 TOOLSET_GRACE = 120 * 86400
-#: Borland linkers wrote this fixed timestamp (1992-06-19 22:22:17 UTC).
-BORLAND_TIMESTAMP = 0x2A425E19
 #: Overlays at least this large with high entropy rate "medium".
 LARGE_OVERLAY = 4096
 #: Resources at least this large are checked for high entropy.
 LARGE_RESOURCE = 4096
-#: Resource bytes read for entropy and embedded-image checks at most.
-MAX_RESOURCE_SCAN = 64 * 1024 * 1024
 #: Parser warnings reported individually; the rest are summarised.
 MAX_WARNING_ANOMALIES = 10
 #: Findings kept per check name (files with thousands of sections); the rest are summarised.
@@ -252,7 +247,8 @@ def overlay_breakdown(pe: PEInfo, data: Buffer, overlay: Optional[OverlayInfo] =
 class _Checks:
     def __init__(self, pe: PEInfo, reader: ByteReader, now: int, threshold: float, entropies: Sequence[float],
                  computed_checksum: Optional[int], file_name: str, chain: EntryChain, overlay: OverlayInfo,
-                 rich: Optional[RichHeader]) -> None:
+                 rich: Optional[RichHeader], poll: Optional[Callable[[], None]] = None) -> None:
+        self.poll = poll
         self.pe = pe
         self.reader = reader
         self.now = now
@@ -631,9 +627,8 @@ class _Checks:
         if stamp > self.now + FUTURE_GRACE:
             self.add("timestamp_future", SEVERITY_MEDIUM, f"the COFF timestamp {format_timestamp(stamp)} lies in the future")
         elif stamp < PE_EPOCH:
-            suffix = " (the fixed value older Borland linkers write)" if stamp == BORLAND_TIMESTAMP else ""
             self.add("timestamp_before_1993", SEVERITY_LOW,
-                     f"the COFF timestamp {format_timestamp(stamp)} predates the PE format{suffix}")
+                     f"the COFF timestamp {format_timestamp(stamp)} predates the PE format")
         mismatched = sorted({entry.time_date_stamp for entry in pe.debug_entries
                              if entry.time_date_stamp not in (0, stamp)})
         if mismatched:
@@ -656,22 +651,10 @@ class _Checks:
     def _toolchain_date(self, stamp: int) -> None:
         pe = self.pe
         header = pe.optional_header
-        version: Optional[Tuple[int, int]] = None
-        source = ""
-        rich = self.rich_header
-        if rich is not None:
-            for entry in rich.entries:
-                found = linker_version_of(entry.tool_id, entry.version)
-                if found is not None and found[1] is not None:
-                    version = (found[0], found[1])
-                    source = f"the Rich header's {product_name(entry.tool_id)} build {entry.version}"
-                    break
-        if version is None and rich is not None:
-            version = (header.major_linker_version, header.minor_linker_version)
-            source = f"linker version {header.linker_version}"
-        if version is None or pe.is_dotnet:
-            return
-        released = toolset_release_date(*version)
+        if self.rich_header is None or pe.is_dotnet:
+            return  # only Microsoft's linker (which writes the Rich header) is dated
+        source = f"linker version {header.linker_version}"
+        released = toolset_release_date(header.major_linker_version, header.minor_linker_version)
         if released is not None and stamp < released - TOOLSET_GRACE:
             self.add("timestamp_predates_toolchain", SEVERITY_MEDIUM,
                      f"the COFF timestamp {format_timestamp(stamp)} is older than {source}, released "
@@ -723,8 +706,16 @@ class _Checks:
         if extra == 0:
             return  # only the certificate table, symbol table, debug data or alignment padding
         explained = breakdown.explained
-        joined = b"".join(self.reader.read_upto(low, high - low) for low, high in breakdown.pieces)
-        value = region_entropy(joined, 0, len(joined))
+        # the counts of every piece are summed instead of joining copies of the pieces (the overlay can be
+        # gigabytes); the skips reproduce read_upto's clamping, so the entropy is the joined bytes' bit for bit
+        counts = [0] * 256
+        view = self.reader.view
+        for low, high in breakdown.pieces:
+            if low < 0 or high <= low or low >= len(view):
+                continue
+            for index, count in enumerate(histogram(view[low:min(len(view), high)], self.poll)):
+                counts[index] += count
+        value = entropy_of_counts(counts)
         severity = SEVERITY_MEDIUM if extra >= LARGE_OVERLAY and value >= self.threshold else SEVERITY_LOW
         kind = f", {info.description}" if info.description else ""
         beyond = [_label(s) for s in pe.sections if s.size_of_raw_data and s.pointer_to_raw_data + s.size_of_raw_data > size]
@@ -827,7 +818,7 @@ class _Checks:
             usual = section.short_name.lower() in (".crt", ".tls", ".data")
             self.add("tls_callbacks_writable", SEVERITY_INFO if usual else SEVERITY_LOW,
                      f"the TLS callback array lies in writable section {_label(section)} and can be changed at run time"
-                     + (" (usual for GNU and Borland linkers)" if usual else ""))
+                     + (" (usual for this section name)" if usual else ""))
 
     def rich(self) -> None:
         header = self.rich_header
@@ -847,23 +838,11 @@ class _Checks:
         if not header.padding_valid:
             self.add("rich_padding_invalid", SEVERITY_MEDIUM,
                      "the three DWORDs after DanS do not decode to zero (the Rich header was edited by hand)")
-        major, minor = pe.optional_header.major_linker_version, pe.optional_header.minor_linker_version
-        for entry in header.entries:
-            found = linker_version_of(entry.tool_id, entry.version)
-            if found is None:
-                continue
-            rich_major, rich_minor = found
-            if rich_major != major or (rich_minor is not None and rich_minor != minor):
-                shown = f"{rich_major}.{rich_minor:02d}" if rich_minor is not None else f"{rich_major}.x"
-                self.add("rich_linker_mismatch", SEVERITY_MEDIUM,
-                         f"the Rich header names {product_name(entry.tool_id)} build {entry.version} (linker {shown}) "
-                         f"but the optional header says linker {pe.optional_header.linker_version} "
-                         "(the Rich header was transplanted or the header edited)")
-            return
+        major = pe.optional_header.major_linker_version
         if major in (2, 3) and not pe.is_dotnet:
             self.add("rich_linker_mismatch", SEVERITY_MEDIUM,
                      f"a Rich header (written only by Microsoft link.exe) together with linker version "
-                     f"{pe.optional_header.linker_version} (GNU ld, Go or Borland)")
+                     f"{pe.optional_header.linker_version} (as GNU ld or the Go linker write it)")
 
     def clr(self) -> None:
         pe = self.pe
@@ -917,8 +896,9 @@ class _Checks:
         elif forwarded:
             self.add("forwarded_exports", SEVERITY_INFO, f"{len(forwarded)} of {len(exports.functions)} export(s) are forwarded")
         if exports.name and self.file_name and _stem(exports.name) != _stem(self.file_name):
+            shown = os.path.basename(self.file_name.replace("\\", "/"))  # a Windows path on every OS
             self.add("export_name_mismatch", SEVERITY_INFO,
-                     f"the export directory names the DLL {exports.name!r}, the file is {os.path.basename(self.file_name)!r}")
+                     f"the export directory names the DLL {exports.name!r}, the file is {shown!r}")
 
     def resources(self) -> None:
         pe = self.pe
@@ -932,24 +912,23 @@ class _Checks:
         if others:
             self.add("resource_tree_malformed", SEVERITY_MEDIUM, "; ".join(others[:4]))
         view = self.reader.view
-        budget = MAX_RESOURCE_SCAN
         ranges = []
         for entry in tree.entries:
-            if entry.offset is None or budget <= 0:
+            if entry.offset is None:
                 continue
-            size = min(entry.size, len(view) - entry.offset, budget)
+            size = min(entry.size, len(view) - entry.offset)
             if size <= 0:
                 continue
-            head = bytes(view[entry.offset:entry.offset + min(size, 0x10000)])
-            if find_embedded_pe(head, 0x200) is not None:
+            # every resource is checked: no budget, since the order of the resources is up to the file
+            if resource_holds_pe(view, entry.offset, entry.size):
                 self.add("embedded_pe_in_resource", SEVERITY_HIGH,
                          f"resource {entry.label} ({entry.size} bytes) holds a PE image")
             custom = isinstance(entry.type, str) or entry.type == RT_RCDATA
             if custom and size >= LARGE_RESOURCE:
                 ranges.append((entry, (entry.offset, entry.offset + size)))
-                budget -= size
         if ranges:
-            values, _ = range_entropies(view, [span for _, span in ranges])
+            # only the bytes of these resources are counted, at most once each (overlapping resources included)
+            values = span_entropies(view, [span for _, span in ranges], self.poll)
             hot = [(entry, value) for (entry, _), value in zip(ranges, values) if value >= self.threshold]
             if hot:
                 shown = ", ".join(f"{entry.label} ({entry.size} bytes, {value:.2f})" for entry, value in hot[:6])
@@ -1029,12 +1008,7 @@ class _Checks:
             self.add("security_cookie_outside_image", SEVERITY_LOW,
                      f"the SecurityCookie address {_hex(cookie)} lies outside the image")
 
-    # -- packers and parser warnings ------------------------------------------
-
-    def upx(self) -> None:
-        info = upx_info(self.pe, self.reader.view)
-        if info.modified:
-            self.add("upx_modified", SEVERITY_MEDIUM, f"modified UPX image: {info.modified} (upx -d refuses such files)")
+    # -- parser warnings ------------------------------------------------------
 
     def warnings(self) -> None:
         warnings = self.pe.warnings
@@ -1061,17 +1035,20 @@ def score_anomalies(
     file_name: str = "",
     chain: Optional[EntryChain] = None,
     overlay: Optional[OverlayInfo] = None,
+    poll: Optional[Callable[[], None]] = None,
 ) -> List[Anomaly]:
     """Run every anomaly check on ``pe`` (parsed from ``data``), most severe first.
 
     ``now`` (seconds since 1970, UTC) is the reference for "timestamp in the
     future"; it defaults to the current time.  ``file_name`` enables the
     checks that compare names in the file with its actual name.  The other
-    keyword arguments may be passed when the caller already has them.
+    keyword arguments may be passed when the caller already has them;
+    ``poll`` is called once per MiB of counted data (an exception it raises,
+    for example to cancel, propagates).
     """
     reader = ByteReader(data)
     if section_entropies is None:
-        section_entropies = range_entropies(reader.view, [pe.section_raw_range(s) for s in pe.sections])[0]
+        section_entropies = range_entropies(reader.view, [pe.section_raw_range(s) for s in pe.sections], poll)[0]
     if computed_checksum is None:
         try:
             computed_checksum = compute_pe_checksum(reader.view, checksum_field_offset(pe.e_lfanew))
@@ -1086,10 +1063,10 @@ def score_anomalies(
     except ParseError:
         rich = None  # data is not the buffer pe was parsed from
     checks = _Checks(pe, reader, int(time.time()) if now is None else int(now), float(entropy_threshold),
-                     list(section_entropies), computed_checksum, str(file_name), chain, overlay, rich)
+                     list(section_entropies), computed_checksum, str(file_name), chain, overlay, rich, poll)
     for check in (checks.sections, checks.headers, checks.directories, checks.entry_point, checks.checksum,
                   checks.timestamps, checks.imports_and_entropy, checks.overlay, checks.certificate, checks.tls,
                   checks.rich, checks.clr, checks.exports, checks.resources, checks.dll_characteristics,
-                  checks.load_config, checks.upx, checks.warnings):
+                  checks.load_config, checks.warnings):
         check()
     return checks.result()

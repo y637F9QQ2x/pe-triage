@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import os
-
 import binaryninja as bn
+from noise import noise
 from pe_builder import SCN_RWX, PEBuilder, SectionSpec
 from pe_triage import bn_adapter as adapter
 from pe_triage.core.annotate import COMMENT_PREFIX
@@ -13,7 +12,7 @@ from pe_triage.core.serialize import TriageState
 
 NOW = 1_800_000_000
 # about 7.8 bits per byte: high entropy at a threshold of 7.0, not at 8.0
-RANDOM = os.urandom(0x400)
+RANDOM = noise(16, 0x400)
 
 
 def _views(data: bytes):

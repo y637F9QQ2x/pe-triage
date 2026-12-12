@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import random
+import re
 import struct
+import time
 
 from pe_builder import PEBuilder, manifest_blob, version_info_blob
 from pe_triage.core import resources as resources_module
@@ -117,3 +120,50 @@ def test_manifest_execution_level():
     assert manifest_execution_level(b"\xff\xfe" + manifest_blob("highestAvailable").decode().encode("utf-16-le")) == (
         "highestAvailable", "false")
     assert manifest_execution_level(b"<assembly/>") == ("", "")
+
+
+# The single regular expressions used before the linear search; kept here as the reference it must agree with.
+_OLD_LEVEL = re.compile(r"requestedExecutionLevel[^>]*?\blevel\s*=\s*[\"']([A-Za-z]+)[\"']", re.IGNORECASE)
+_OLD_UI_ACCESS = re.compile(r"requestedExecutionLevel[^>]*?\buiAccess\s*=\s*[\"']([A-Za-z]+)[\"']", re.IGNORECASE)
+_TOKENS = ("requestedExecutionLevel", "REQUESTEDEXECUTIONLEVEL", "requestedExecutionLevelX", "Level", "level",
+           "level='x'", 'level="asInvoker"', "level = 'highestAvailable'", "Xlevel='y'", "uiAccess='true'",
+           'uiaccess="False"', "xuiAccess='a'", ">", "<", " ", "\t", "\n", "'", '"', "=", "İ", "ı",
+           "K", "_", "a", "1", "/>", "<requestedExecutionLevel ", "level=", "uiAccess=")
+
+
+def _old_level(text: str):
+    level = _OLD_LEVEL.search(text)
+    access = _OLD_UI_ACCESS.search(text)
+    return (level.group(1) if level else "", access.group(1).lower() if access else "")
+
+
+def test_the_linear_search_agrees_with_the_old_regular_expressions():
+    rng = random.Random(4242)
+    for iteration in range(3000):
+        text = "".join(rng.choice(_TOKENS) for _ in range(rng.randint(0, 24)))
+        expected = _old_level(text)
+        assert manifest_execution_level(text.encode("utf-8")) == expected, (iteration, text)
+        assert manifest_execution_level(b"\xff\xfe" + text.encode("utf-16-le")) == expected, (iteration, text)
+    # an attribute glued to the element name is not an attribute, also when a later element follows
+    for text in ("<requestedExecutionLevellevel='x'>", "requestedExecutionLevel Xlevel='a' level='b'",
+                 "requestedExecutionLevel >level='a' requestedExecutionLevel level='b'"):
+        assert manifest_execution_level(text.encode()) == _old_level(text)
+
+
+def _crafted_manifest() -> str:
+    """64 KiB of element names without any '>': quadratic for the old expressions."""
+    unit = "requestedExecutionLevel "
+    return unit * (resources_module.MAX_MANIFEST // len(unit))
+
+
+def test_a_crafted_manifest_is_searched_in_linear_time():
+    text = _crafted_manifest()
+    blobs = (text.encode("utf-8"), b"\xff\xfe" + text.encode("utf-16-le")[:resources_module.MAX_MANIFEST - 2])
+    started = time.perf_counter()
+    for _ in range(10):
+        for blob in blobs:
+            assert manifest_execution_level(blob) == ("", "")
+    # algorithmic bound only (the old expressions needed about 3 s per call, 60 s for these 20 calls)
+    assert time.perf_counter() - started < 30.0
+    tail = (text[:-240] + "level='requireAdministrator' uiAccess='TRUE'>").encode("utf-8")  # whole units cut
+    assert manifest_execution_level(tail) == ("requireAdministrator", "true")

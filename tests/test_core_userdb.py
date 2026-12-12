@@ -8,13 +8,14 @@ from pe_triage.core import userdb as userdb_module
 from pe_triage.core.errors import ParseError
 from pe_triage.core.userdb import parse_user_database
 
+#: A synthetic signature file in the PEiD-style text format.
 PEID = """; comment line
-[UPX 2.x -> Markus & Laszlo]
-signature = 60 BE ?? ?? ?? ?? 8D BE
+[My packer 1.0 -> Me]
+signature = B8 4D 59 ?? ?? 50 C3
 ep_only = true
 
 [Half nibble -> Someone]
-signature = 33 C0 E9 ?? ?0
+signature = 4D 59 E9 ?? ?0
 ep_only = false
 
 [Broken]
@@ -31,7 +32,7 @@ signature = AA BB
 def test_peid_files():
     database = parse_user_database(PEID, "userdb.txt")
     names = [item.name for item in database.signatures]
-    assert names == ["UPX 2.x -> Markus & Laszlo", "Half nibble -> Someone", "Default ep only"]
+    assert names == ["My packer 1.0 -> Me", "Half nibble -> Someone", "Default ep only"]
     assert database.signatures[0].ep_only and not database.signatures[1].ep_only
     assert database.signatures[2].ep_only  # ep_only defaults to true
     assert all(item.category == "user" and item.confidence == 0.7 for item in database.signatures)

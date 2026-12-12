@@ -3,13 +3,14 @@ from __future__ import annotations
 import struct
 
 from pe_builder import SCN_CODE, SCN_DATA, SCN_RWX, PEBuilder, SectionSpec
-from pe_triage.core.entry import MAX_HOPS, follow_entry, skip_nops
+from pe_triage.core.entry import MAX_HOPS, follow_entry
 from pe_triage.core.pe_parser import parse_pe
 
-UPX_STUB = bytes.fromhex("60be00104000 8dbe00f0ffff".replace(" ", "")) + b"\x57\x83\xcd\xff" + b"\x90" * 16
+#: Synthetic code that is not a control transfer (xor eax, eax; inc eax; mov ecx, eax; mov edx, eax; ret).
+TARGET_CODE = bytes.fromhex("31c04089c189c2c3") + b"\x90" * 16
 
 
-def _chain(first: bytes, second: bytes = UPX_STUB, **options):
+def _chain(first: bytes, second: bytes = TARGET_CODE, **options):
     built = PEBuilder(sections=[SectionSpec(b".text", first + b"\xcc" * 32), SectionSpec(b".stub", second, SCN_RWX)],
                       **options).build()
     data = built.bytes()
@@ -23,7 +24,7 @@ def _rel32(source: int, target: int, length: int = 5) -> bytes:
 def test_jmp_rel32_into_another_section():
     built, info, chain = _chain(b"\xe9" + _rel32(0x1000, 0x2000))
     assert [(hop.source, hop.target, hop.kind) for hop in chain.hops] == [(0x1000, 0x2000, "jmp rel32")]
-    assert chain.final == 0x2000 and chain.code[1].startswith(UPX_STUB[:8])
+    assert chain.final == 0x2000 and chain.code[1].startswith(TARGET_CODE[:8])
     assert chain.describe() == "jmp rel32 to RVA 0x2000"
     assert chain.stop == ""  # the stub's first instruction is not a transfer
 
@@ -33,7 +34,7 @@ def test_short_jumps_push_ret_and_call_pop():
     assert [hop.kind for hop in chain.hops] == ["jmp rel8", "jmp rel32"]
     _, _, chain = _chain(b"\x68" + struct.pack("<I", 0x402000) + b"\xc3")
     assert [(hop.kind, hop.target) for hop in chain.hops] == [("push imm32; ret", 0x2000)]
-    _, _, chain = _chain(b"\xe8" + _rel32(0x1000, 0x2000), b"\x58" + UPX_STUB)
+    _, _, chain = _chain(b"\xe8" + _rel32(0x1000, 0x2000), b"\x58" + TARGET_CODE)
     assert [hop.kind for hop in chain.hops] == ["call rel32 into a pop"]
     _, _, chain = _chain(b"\xe8" + _rel32(0x1000, 0x2000))  # the target does not pop: an ordinary call
     assert chain.hops == ()
@@ -83,12 +84,6 @@ def test_entry_points_without_file_data():
     assert chain.hops == () and chain.code == () and chain.stop == "no file data at the entry point"
     data = PEBuilder(entry_rva=0, dll=True).build().bytes()
     assert follow_entry(parse_pe(data), data).final == 0
-
-
-def test_skip_nops():
-    assert skip_nops(b"\x90\x90\x60") == 2
-    assert skip_nops(b"\x90" * 40) == 16
-    assert skip_nops(b"") == 0
 
 
 def test_data_sections_are_followed_too():

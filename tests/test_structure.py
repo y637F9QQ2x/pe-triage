@@ -22,9 +22,15 @@ FORBIDDEN_MODULES = {
     "requests", "ctypes", "pickle", "marshal", "shelve", "multiprocessing", "webbrowser", "importlib",
 }
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
-FORBIDDEN_OS_CALLS = {"system", "popen", "execv", "execve", "execl", "spawnl", "spawnv", "startfile", "fork"}
+FORBIDDEN_OS_CALLS = {
+    "system", "popen", "startfile", "fork", "forkpty", "remove", "unlink", "removedirs", "rmdir",
+    "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
+    "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
+    "posix_spawn", "posix_spawnp",
+}
 CORE_MODULES = ("pe_parser", "signatures", "rich_header", "imphash", "tls", "anomalies", "entropy", "clr", "exports",
-                "resources", "loadconfig", "certificate", "overlay", "entry", "richdb", "userdb", "patterns")
+                "resources", "loadconfig", "certificate", "overlay", "entry", "toolsets", "userdb", "patterns",
+                "annotate", "render", "timefmt")
 
 
 def _python_files(base):
@@ -89,7 +95,7 @@ def test_package_init_holds_only_the_version():
 
     tree = _parse(os.path.join(PACKAGE, "__init__.py"))
     assert all(isinstance(node, (ast.Expr, ast.Assign)) for node in tree.body)
-    assert __version__ == "1.1.0"
+    assert __version__ == "1.1.1"
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=os.path.basename)
@@ -126,6 +132,8 @@ def test_no_dynamic_code_execution_network_or_processes(path):
         if not level:
             assert module.split(".")[0] not in FORBIDDEN_MODULES, (path, module)
     for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "os" and not node.level:
+            assert not {alias.name for alias in node.names} & (FORBIDDEN_OS_CALLS | {"*"}), (path, node.lineno)
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 assert node.func.id not in FORBIDDEN_CALLS, (path, node.lineno)
@@ -217,13 +225,31 @@ def test_readme_documents_every_command_and_setting():
         readme = handle.read()
     for _, name, _, _, _ in plugin.COMMANDS:
         assert name.split("\\")[-1] in readme, name
-    for key, _ in plugin.SETTINGS:
+        assert "Plugins > PE Triage > " + name.split("\\")[-1] in readme, name  # the full menu path
+    for key, properties in plugin.SETTINGS:
         assert f"`{key}`" in readme, key
+        assert f"| `{key}` | {properties['title']} |" in readme, key  # every setting with its title
+    for variable in ("PE_TRIAGE_REAL_BINARIES", "BN_INSTALL_DIR"):  # the opt-in test variables
+        assert f"`{variable}" in readme, variable
+    assert 'python -m pip install pytest "coverage[toml]"' in readme
+    assert "python -m coverage run -m pytest tests/ -v" in readme and "python -m coverage report" in readme
+
+
+def test_readme_documents_the_user_signature_search_limit():
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+        readme = " ".join(handle.read().split())
+    sentence = readme[readme.index("`ep_only = false` searches"):][:400]
+    assert "at most at the first 256 places" in sentence and "first 256 offsets" in sentence
+    from pe_triage.core import signatures
+
+    with open(signatures.__file__, encoding="utf-8") as handle:
+        source = handle.read()
+    assert "signature.pattern.search(region, limit=256)" in source  # the documented limit is the one used
 
 
 def test_readme_lists_every_signature_and_check():
     from pe_triage.core.anomalies import score_anomalies  # noqa: F401  (module must import)
-    from pe_triage.core.signatures import CONTENT_MARKERS, ENTRY_SIGNATURES, SECTION_SIGNATURES
+    from pe_triage.core.signatures import CONTENT_MARKERS, SECTION_SIGNATURES
 
     with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
         readme = handle.read()
@@ -231,8 +257,6 @@ def test_readme_lists_every_signature_and_check():
         assert signature.name in readme, signature.name
         for alias in signature.section_names:
             assert f"`{alias}`" in readme, alias
-    for signature in ENTRY_SIGNATURES:
-        assert signature.name in readme, signature.name
     for marker in CONTENT_MARKERS:
         assert marker.name in readme, marker.name
     from pe_triage.core.sigdata import DOTNET_MARKERS, VERSION_INFO_MARKERS
@@ -252,3 +276,58 @@ def test_readme_lists_every_signature_and_check():
     assert len(names) > 30
     for name in names:
         assert f"`{name}`" in readme, name
+
+
+def test_provenance_names_a_public_source_for_every_built_in_identifier():
+    """Every built-in identifier is listed in core/PROVENANCE.md next to the public source it comes from."""
+    from pe_triage.core.overlay import MAGICS, PYINSTALLER_MAGIC, _COOKIES
+    from pe_triage.core.sigdata import CONTENT_MARKERS, DOTNET_MARKERS, SECTION_SIGNATURES, VERSION_INFO_MARKERS
+
+    with open(os.path.join(CORE, "PROVENANCE.md"), encoding="utf-8") as handle:
+        provenance = handle.read()
+    names = {signature.name for signature in SECTION_SIGNATURES}
+    names |= {marker.name for marker in CONTENT_MARKERS + DOTNET_MARKERS}
+    names |= {name for _, name, _, _ in VERSION_INFO_MARKERS}
+    for name in names:
+        assert name in provenance, name
+    for signature in SECTION_SIGNATURES:
+        for alias in signature.section_names:
+            assert f"`{alias}`" in provenance, alias
+    for _, _, description in MAGICS + _COOKIES:
+        assert description.split()[0] in provenance, description
+    for source in ("PKWARE", "7zFormat.txt", "RARLAB", "MS-CAB", "RFC 1952", "bzip2", "xz file format", "ISO 32000",
+                   "PNG", "MS-CFB", "CodeView", "X.690", "PEP 441"):
+        assert source in provenance, source
+    assert PYINSTALLER_MAGIC and "PyInstaller" in provenance
+    for text in ("pefile", "2024.8.26", "MIT", "tools/gen_ordinals.py", "No byte patterns of third-party code"):
+        assert text in provenance, text
+
+
+def test_no_third_party_signature_tables_are_bundled():
+    """Packer and protector stub signatures and the Rich product-id table are not shipped (licence hygiene)."""
+    from pe_triage.core import sigdata, signatures
+
+    for removed in ("ENTRY_SIGNATURES", "EntrySignature"):
+        assert not hasattr(sigdata, removed) and not hasattr(signatures, removed)
+    assert not os.path.exists(os.path.join(CORE, "richdb.py"))
+    for path in PACKAGE_FILES:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        assert "userdb.txt and Detect It Easy databases" not in text, path
+
+
+def test_readme_tables_match_the_built_in_identifiers():
+    """Every built-in identifier appears in the README with its category, confidence and scope."""
+    from pe_triage.core.sigdata import CONTENT_MARKERS, DOTNET_MARKERS, SECTION_SIGNATURES
+
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+        readme = handle.read()
+    for marker in CONTENT_MARKERS:
+        where = {"file": "the file", "headers": "the headers"}[marker.scope]
+        assert f"| {marker.name} | {marker.category} | {marker.confidence:g} | {where} |" in readme, marker
+    for signature in SECTION_SIGNATURES:
+        names = ", ".join(f"`{alias}`" for alias in signature.section_names)
+        assert f"| {signature.name} | {signature.category} | {signature.confidence:g} | {names} |" in readme, signature
+    for marker in DOTNET_MARKERS:
+        needle = marker.needle.decode("latin-1")
+        assert f"| {marker.name} | {marker.category} | {marker.confidence:g} | `{needle}` |" in readme, marker

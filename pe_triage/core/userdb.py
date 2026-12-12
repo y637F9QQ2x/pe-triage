@@ -1,16 +1,16 @@
 """User signature databases: PEiD ``userdb.txt`` files and a JSON format.
 
-PEiD format (``;`` starts a comment line)::
+PEiD-style text format (``;`` starts a comment line)::
 
-    [UPX 3.x -> Markus & Laszlo]
-    signature = 60 BE ?? ?? ?? ?? 8D BE
+    [My packer 1.0]
+    signature = EB 08 4D 59 50 41 43 4B ?? ?? ?0
     ep_only = true
 
 JSON format::
 
     {"signatures": [
         {"name": "My packer", "category": "packer", "confidence": 0.8,
-         "entry": "60 BE ?? ?? ?? ??", "ep_only": true},
+         "entry": "EB 08 4D 59 50 41 43 4B", "ep_only": true},
         {"name": "My protector", "section": ".myprot"},
         {"name": "My bundler", "category": "bundler", "content": "MYBUNDLE!"}
     ]}

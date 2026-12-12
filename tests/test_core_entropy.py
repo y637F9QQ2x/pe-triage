@@ -8,7 +8,15 @@ from types import SimpleNamespace
 import pytest
 
 from pe_builder import PEBuilder, SectionSpec, SCN_DATA
-from pe_triage.core.entropy import region_entropy, section_entropy, shannon_entropy
+from pe_triage.core import entropy as entropy_module
+from pe_triage.core.entropy import (
+    histogram,
+    range_entropies,
+    region_entropy,
+    section_entropy,
+    shannon_entropy,
+    span_entropies,
+)
 from pe_triage.core.pe_parser import parse_pe
 
 
@@ -88,6 +96,86 @@ def test_section_entropy_accepts_any_objects_and_clamps_to_the_file():
     ]
     assert section_entropy(data, sections) == [("a", pytest.approx(8.0)), ("b", 0.0)]
     assert section_entropy(data, []) == []
+
+
+def _random_ranges(rng: random.Random, size: int):
+    ranges = []
+    for _ in range(rng.randint(0, 8)):
+        start = rng.randint(-20, size + 20)
+        kind = rng.randrange(4)
+        if kind == 0:
+            end = start  # empty
+        elif kind == 1:
+            end = start - rng.randint(1, 10)  # reversed
+        else:
+            end = start + rng.randint(1, size + 30)  # possibly past the end
+        ranges.append((start, end))
+    if ranges and rng.random() < 0.3:
+        ranges.append(rng.choice(ranges))  # duplicates overlap completely
+    return ranges
+
+
+def test_span_entropies_equal_range_entropies_bit_for_bit():
+    rng = random.Random(2024)
+    for iteration in range(2000):
+        size = rng.randint(0, 300)
+        alphabet = rng.choice((b"\x00", b"ab", bytes(range(256)), b"\x00\x00\x00\xff"))
+        data = bytes(rng.choice(alphabet) for _ in range(size))
+        ranges = _random_ranges(rng, size)
+        assert span_entropies(data, ranges) == range_entropies(data, ranges)[0], (iteration, ranges)
+    assert span_entropies(b"abc", []) == []
+
+
+def test_span_entropies_count_only_the_covered_bytes(monkeypatch):
+    counted = []
+    real = entropy_module._count
+
+    def spy(view, poll, total):
+        counted.append(len(view))
+        return real(view, poll, total)
+
+    monkeypatch.setattr(entropy_module, "_count", spy)
+    rng = random.Random(77)
+    for _ in range(200):
+        size = rng.randint(0, 5000)
+        data = bytes(size)
+        ranges = _random_ranges(rng, size)
+        counted.clear()
+        span_entropies(data, ranges)
+        covered = set()
+        for start, end in ranges:
+            covered.update(range(max(0, start), min(max(start, end), size)))
+        assert sum(counted) <= len(covered)
+    counted.clear()
+    span_entropies(bytes(1 << 16), [(100, 200), (150, 300), (60000, 60010)])
+    assert sum(counted) == 210  # the union, never the 64 KiB buffer
+
+
+def test_counting_polls_once_per_mebibyte():
+    calls = []
+    data = bytes(3 * (1 << 20) + 5)
+    assert histogram(data, lambda: calls.append(1)) == [len(data)] + [0] * 255
+    assert len(calls) == 3
+    calls.clear()
+    histogram(bytes(1000), lambda: calls.append(1))
+    assert calls == []  # small buffers never poll
+    calls.clear()
+    # range pieces below 1 MiB still add up: the running total decides
+    ranges = [(index * 300000, (index + 1) * 300000) for index in range(10)]
+    values, _ = range_entropies(data, ranges, lambda: calls.append(1))
+    assert len(calls) == 3 and values == [0.0] * 10
+    calls.clear()
+    assert span_entropies(data, ranges, lambda: calls.append(1)) == [0.0] * 10
+    assert len(calls) == 2  # 3,000,000 covered bytes
+
+    class Stop(Exception):
+        pass
+
+    def stop():
+        raise Stop()
+
+    with pytest.raises(Stop):
+        range_entropies(data, [], stop)
 
 
 def test_against_pefile_when_installed():

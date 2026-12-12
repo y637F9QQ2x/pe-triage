@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-import os
 import random
 import struct
 
 import pytest
 
+from noise import noise as make_noise
 from pe_builder import SCN_BSS, SCN_CODE, SCN_DATA, SCN_RDATA, SCN_RWX, PEBuilder, SectionSpec
 from pe_triage.core import anomalies as anomalies_module
 from pe_triage.core.anomalies import (
-    BORLAND_TIMESTAMP,
     PE_EPOCH,
     SEVERITIES,
     SEVERITY_WEIGHTS,
@@ -185,8 +184,8 @@ def test_timestamp_checks(timestamp, name, severity):
 
 def test_timestamp_tolerances_and_details():
     assert _score(_clean(timestamp=NOW + 3600).build().bytes()) == []
-    found = _get(_score(_clean(timestamp=BORLAND_TIMESTAMP).build().bytes()), "timestamp_before_1993")
-    assert "1992-06-19 22:22:17 UTC" in found.detail and "Borland" in found.detail
+    found = _get(_score(_clean(timestamp=0x2A425E19).build().bytes()), "timestamp_before_1993")
+    assert found.detail == "the COFF timestamp 0x2a425e19 (1992-06-19 22:22:17 UTC) predates the PE format"
     found = _get(_score(_clean(timestamp=NOW + 10 * 86400).build().bytes()), "timestamp_future")
     assert "2027-01-25" in found.detail
 
@@ -203,7 +202,7 @@ def test_debug_timestamp_mismatch_and_reproducible_builds():
 
 
 def test_entropy_and_import_checks():
-    noise = os.urandom(0x2000)
+    noise = make_noise(206, 0x2000)
     packed = PEBuilder(imports=[("KERNEL32.dll", ["LoadLibraryA", "GetProcAddress"])], checksum="auto",
                        sections=[SectionSpec(b".text", b"\xc3" * 64), SectionSpec(b".packed", noise, SCN_CODE)])
     found = _score(packed.build().bytes())
@@ -236,7 +235,7 @@ def test_section_entropy_passthrough():
 def test_overlay_checks():
     found = _get(_score(_clean(overlay=b"tail" * 10).build().bytes()), "overlay")
     assert found.severity == "low" and found.detail.startswith("40 byte(s)")
-    found = _get(_score(_clean(overlay=os.urandom(8192)).build().bytes()), "overlay")
+    found = _get(_score(_clean(overlay=make_noise(239, 8192)).build().bytes()), "overlay")
     assert found.severity == "medium"
     assert "overlay" not in _names(_score(_clean(certificate=b"\x30" * 64).build().bytes()))
     found = _get(_score(_clean(overlay=b"x" * 8, certificate=b"\x30" * 64).build().bytes()), "overlay")
@@ -320,7 +319,7 @@ def test_default_reference_time_is_now():
 @pytest.mark.parametrize("seed", range(5))
 def test_random_section_layouts_do_not_crash(seed):
     rng = random.Random(seed)
-    sections = [SectionSpec(b".s%d" % index, os.urandom(rng.randint(0, 600)), rng.choice([SCN_CODE, SCN_DATA, SCN_RWX]))
+    sections = [SectionSpec(b".s%d" % index, rng.randbytes(rng.randint(0, 600)), rng.choice([SCN_CODE, SCN_DATA, SCN_RWX]))
                 for index in range(rng.randint(1, 8))]
     data = PEBuilder(sections=sections, imports=CLEAN_IMPORTS).build().bytes()
     assert all(item.severity in SEVERITIES for item in _score(data))

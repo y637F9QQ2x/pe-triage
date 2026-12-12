@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 
+import pytest
+
 import binaryninja as bn
 from pe_builder import PEBuilder, SectionSpec
 from pe_triage import bn_adapter as adapter
@@ -138,7 +140,10 @@ def test_folder_triage_limits_and_cancellation(plugin_env, tmp_path, monkeypatch
     monkeypatch.setattr(plugin_env, "MAX_BATCH_FILES", 3)
     task = plugin_env.BatchTask(object(), str(tmp_path), plugin_env.read_config(), show=False)
     task.start()
-    assert len(task.rows) + len(task.skipped) == 3
+    examined = [row for row in task.skipped if "not examined" not in row[1]]
+    assert len(task.rows) + len(examined) == 3  # the three examined files are all accounted for
+    assert [row for row in task.skipped if "not examined" in row[1]] == [
+        ("2.exe", "not examined: the folder holds more than 3 files (this and later files were skipped)")]
     assert any("larger than the size limit" in reason for _, reason in task.skipped)
     assert any(entry[1].startswith(f"PE Triage of {tmp_path}") for entry in bn.LOG)
     bn.BackgroundTaskThread.auto_cancel_after = 1
@@ -162,6 +167,86 @@ def test_folder_triage_reports_unreadable_files(plugin_env, tmp_path, monkeypatc
     assert task.skipped == [("a.exe", "denied")]
     markdown, _ = task.render()
     assert "| - | a\\.exe | skipped: denied |" in markdown
+
+
+def test_truncated_folders_say_so_in_every_export(plugin_env, tmp_path, monkeypatch):
+    from pe_triage.core.batch import render_batch
+
+    for index in range(3):
+        (tmp_path / f"{index}.exe").write_bytes(_sample())
+    monkeypatch.setattr(plugin_env, "MAX_BATCH_FILES", 2)
+    task = plugin_env.BatchTask(object(), str(tmp_path), plugin_env.read_config(), show=False)
+    task.start()
+    marker = "not examined: the folder holds more than 2 files (this and later files were skipped)"
+    assert task.skipped == [("2.exe", marker)] and len(task.rows) == 2
+    assert marker in render_batch(task.result, "csv")
+    assert {"path": "2.exe", "reason": marker} in json.loads(render_batch(task.result, "json"))["skipped"]
+    monkeypatch.setattr(plugin_env, "MAX_BATCH_FILES", 3)  # exactly at the limit: nothing is marked
+    task = plugin_env.BatchTask(object(), str(tmp_path), plugin_env.read_config(), show=False)
+    task.start()
+    assert task.skipped == [] and len(task.rows) == 3
+
+
+def test_unreadable_subfolders_are_listed(plugin_env, tmp_path, monkeypatch):
+    (tmp_path / "a.exe").write_bytes(_sample())
+    real_walk = os.walk
+
+    def walk(top, onerror=None, **kwargs):
+        error = PermissionError(13, "Permission denied", os.path.join(str(top), "locked"))
+        if onerror is not None:
+            onerror(error)
+        yield from real_walk(top, onerror=onerror, **kwargs)
+
+    monkeypatch.setattr(plugin_env.os, "walk", walk)
+    task = plugin_env.BatchTask(object(), str(tmp_path), plugin_env.read_config(), show=False)
+    task.start()
+    assert task.skipped == [("locked", "folder not read: Permission denied")]
+    assert [relative for relative, _ in task.rows] == ["a.exe"]
+
+
+def test_cancelling_a_folder_run_stops_inside_the_current_file(plugin_env, tmp_path):
+    for index in range(2):
+        (tmp_path / f"{index}.exe").write_bytes(_sample())
+    bn.BackgroundTaskThread.auto_cancel_after = 1  # cancelled once the first file's progress line is set
+    task = plugin_env.BatchTask(object(), str(tmp_path), plugin_env.read_config(), show=False)
+    task.start()
+    assert task.rows == [] and task.cancelled_early  # the first file's triage was stopped, not finished
+    assert not any("triage failed" in reason for _, reason in task.skipped)
+    assert task.result.cancelled
+    assert any(entry[1] == "batch triage cancelled after 0 file(s)" for entry in bn.LOG)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes need POSIX")
+def test_folder_runs_skip_files_that_are_not_regular(plugin_env, tmp_path):
+    import threading
+
+    (tmp_path / "a.exe").write_bytes(_sample())
+    os.mkfifo(str(tmp_path / "b.pipe"))  # opening it for reading would block until a writer appears
+    task = plugin_env.BatchTask(object(), str(tmp_path), plugin_env.read_config(), show=False)
+    thread = threading.Thread(target=task.start, daemon=True)
+    thread.start()
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert [relative for relative, _ in task.rows] == ["a.exe"] and task.skipped == []
+
+
+def test_files_that_grow_past_the_limit_are_not_read_whole(plugin_env, tmp_path, monkeypatch):
+    import stat as stat_module
+
+    bn.Settings().set_integer("pe_triage.maxFileSizeMiB", 1)
+    big = tmp_path / "big.exe"
+    big.write_bytes(b"MZ" + b"\x00" * (2 * 1024 * 1024))
+    real_stat = os.stat
+
+    def small_stat(path, *args, **kwargs):
+        if os.path.abspath(str(path)) == os.path.abspath(str(big)):
+            return os.stat_result((stat_module.S_IFREG | 0o644, 0, 0, 1, 0, 0, 100, 0, 0, 0))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(plugin_env.os, "stat", small_stat)
+    task = plugin_env.BatchTask(object(), str(tmp_path), plugin_env.read_config(), show=False)
+    task.start()
+    assert task.rows == [] and task.skipped == [("big.exe", "larger than the size limit")]
 
 
 def test_bytes_paths_from_dialogs(plugin_env, tmp_path):

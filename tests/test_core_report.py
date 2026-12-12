@@ -29,7 +29,7 @@ def _sample(**options) -> bytes:
         rich=[(0x104, 30148, 12)],
         pdb_path=r"C:\work\sample.pdb",
         sections=[SectionSpec(b"UPX0", b"", SCN_RWX, virtual_size=0x4000, raw_size=0),
-                  SectionSpec(b"UPX1", bytes.fromhex("60be00104000 8dbe00f0ffff".replace(" ", "")) + b"\x90" * 64, SCN_RWX)],
+                  SectionSpec(b"UPX1", bytes.fromhex("b84d59504b50c3") + b"\x90" * 64, SCN_RWX)],
         entry=(1, 0),
         overlay=b"overlay-data",
         checksum="auto",
@@ -99,6 +99,34 @@ def test_progress_exceptions_propagate():
         triage(_sample(), progress=stop)
 
 
+def test_progress_is_polled_inside_the_long_phases():
+    import traceback
+
+    class Stop(Exception):
+        pass
+
+    data = _sample(overlay=b"\x00" * (4 * 1024 * 1024))  # a multi-MiB file
+    seen = []
+
+    def stop_on_the_third_entropy_call(message: str) -> None:
+        seen.append(message)
+        if seen.count("computing section entropy") == 3:
+            raise Stop()
+
+    with pytest.raises(Stop) as caught:
+        triage(data, progress=stop_on_the_third_entropy_call)
+    frames = [frame.name for frame in traceback.extract_tb(caught.value.__traceback__)]
+    assert "range_entropies" in frames  # raised from inside the counting, not between phases
+    phases = []
+    triage(data, now=NOW, progress=phases.append)
+    assert phases.count("computing section entropy") == 1 + 4  # the phase, then once per MiB counted
+    assert phases.count("matching packer and compiler signatures") > 1  # the windowed content searches poll too
+    assert [phase for index, phase in enumerate(phases) if phase not in phases[:index]] == [
+        "hashing the file", "parsing the PE headers", "computing section entropy",
+        "decoding the Rich header, TLS directory and resources", "matching packer and compiler signatures",
+        "scoring anomalies"]
+
+
 def test_triage_without_checksum_field_and_with_unreadable_tls():
     built = PEBuilder(directories={9: (0x7FFF0000, 24)}).build()
     report = triage(built.bytes(), now=NOW)
@@ -125,7 +153,7 @@ def test_markdown_rendering_and_escaping():
     assert text.startswith("PE Triage: evil<script>|name.exe\n")
     assert "\\x0a\\x01*_#" in text
     assert "Rich header: key" in text and "TLS callbacks: 0: VA 0x401000" in text
-    assert "Utc1900_C build 30148 x12 (Visual Studio 2019 16.11 (MSVC 14.29.30148))" in text
+    assert "product id 0x104 build 30148 x12" in text
 
 
 def test_rendering_of_minimal_and_error_reports():
@@ -134,7 +162,7 @@ def test_rendering_of_minimal_and_error_reports():
     assert "No Rich header." in markdown and "None." in markdown
     assert "## Parser warnings" not in markdown
     empty = TriageReport(file_name="", file_size=0, md5="", sha1="", sha256="")
-    assert "No packer, protector, compiler, installer or bundler signature matched." in render_markdown(empty)
+    assert "No packer, protector, compiler, installer, bundler or user signature matched." in render_markdown(empty)
     assert "No anomalies found." in render_markdown(empty)
     assert "Detections:\n  none" in render_text(empty) and "Anomalies:\n  none" in render_text(empty)
     error = triage(b"MZ" + b"\x00" * 100, "bad.exe")
@@ -151,7 +179,7 @@ def test_rendering_of_minimal_and_error_reports():
 def test_summary_line():
     report = triage(_sample(), "s.exe", now=NOW)
     line = summary_line(report)
-    assert line.startswith(f"anomaly score {report.score}/100; packer: UPX (0.99)")
+    assert line.startswith(f"anomaly score {report.score}/100; packer: UPX (0.96)")  # the two section names
     assert "compiler: Microsoft Visual C++" in line
     assert line.endswith("1 TLS callback(s)")
     assert summary_line(triage(b"junk")) .startswith("not a PE image: ")
@@ -160,12 +188,12 @@ def test_summary_line():
     assert summary_line(quiet) == "anomaly score 0/100; compiler: Go"
     # low-confidence detections are labelled as hints, every category gets its own label
     mixed = TriageReport(file_name="", file_size=0, md5="", sha1="", sha256="", detections=(
-        Detection("Themida/WinLicense", 0.4, ("x",), "protector"), Detection("Delphi", 0.3, ("x",), "compiler"),
+        Detection("Example protector", 0.4, ("x",), "protector"), Detection("Delphi", 0.3, ("x",), "compiler"),
         Detection("Inno Setup", 0.9, ("x",), "installer"), Detection("Electron", 0.9, ("x",), "bundler"),
-        Detection("ImpREC (rebuilt imports)", 0.6, ("x",), "tool"), Detection("Mine", 0.7, ("x",), "user")))
+        Detection("Example tool", 0.6, ("x",), "tool"), Detection("Mine", 0.7, ("x",), "user")))
     assert summary_line(mixed) == (
-        "anomaly score 0/100; protector: Themida/WinLicense (possible, 0.40); compiler: Delphi (possible); "
-        "installer: Inno Setup; bundler: Electron; tool: ImpREC (rebuilt imports); user signature: Mine (0.70)")
+        "anomaly score 0/100; protector: Example protector (possible, 0.40); compiler: Delphi (possible); "
+        "installer: Inno Setup; bundler: Electron; tool: Example tool; user signature: Mine (0.70)")
 
 
 def test_escaping_helpers():

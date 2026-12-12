@@ -1,29 +1,29 @@
 from __future__ import annotations
 
+import json
+import random
+
 import pytest
 
 from pe_builder import SCN_DATA, SCN_RWX, PEBuilder, SectionSpec
+from pe_triage.core import signatures as signatures_module
+from pe_triage.core import sigdata
 from pe_triage.core.errors import ParseError
+from pe_triage.core.patterns import BytePattern
 from pe_triage.core.pe_parser import parse_pe
+from pe_triage.core.userdb import parse_user_database
 from pe_triage.core.signatures import (
     CATEGORIES,
     CATEGORY_COMPILER,
     CATEGORY_PACKER,
-    CATEGORY_PROTECTOR,
     CONTENT_MARKERS,
     DELPHI,
-    ENTRY_SIGNATURES,
     GCC_NAME,
     SECTION_SIGNATURES,
-    BytePattern,
     Detection,
     detect_packer_compiler,
     visual_studio_for_linker,
 )
-
-
-def _fill(pattern: BytePattern, filler: int = 0x41) -> bytes:
-    return bytes(filler if value is None else value for value in pattern.values)
 
 
 def _detect(data: bytes, with_content: bool = True):
@@ -43,40 +43,39 @@ def _by_name(detections, name) -> Detection:
 
 
 def test_byte_patterns():
-    pattern = BytePattern.parse("60 BE ?? ?? ?? ?? 8D be")
-    assert pattern.values == (0x60, 0xBE, None, None, None, None, 0x8D, 0xBE)
-    assert pattern.matches(b"\x60\xbe\x01\x02\x03\x04\x8d\xbe")
-    assert pattern.matches(b"xx\x60\xbe\x01\x02\x03\x04\x8d\xbe", 2)
-    assert not pattern.matches(b"\x60\xbe\x01\x02\x03\x04\x8d")
-    assert not pattern.matches(b"\x61\xbe\x01\x02\x03\x04\x8d\xbe")
-    assert not pattern.matches(b"\x60\xbe\x01\x02\x03\x04\x8d\xbe", -1)
+    pattern = BytePattern.parse("4D 59 ?? ?? ?? ?? 50 4b")
+    assert pattern.values == (0x4D, 0x59, None, None, None, None, 0x50, 0x4B)
+    assert pattern.matches(b"MY\x01\x02\x03\x04PK")
+    assert pattern.matches(b"xxMY\x01\x02\x03\x04PK", 2)
+    assert not pattern.matches(b"MY\x01\x02\x03\x04P")
+    assert not pattern.matches(b"NY\x01\x02\x03\x04PK")
+    assert not pattern.matches(b"MY\x01\x02\x03\x04PK", -1)
     for text in ("", "6", "GG", "60 ?", "600"):
         with pytest.raises(ParseError):
             BytePattern.parse(text)
 
 
-@pytest.mark.parametrize("signature", ENTRY_SIGNATURES, ids=lambda item: item.description)
-def test_every_entry_signature(signature):
-    code = _fill(signature.pattern) + b"\xc3" * 16
-    built = PEBuilder(pe32_plus=signature.machine == "x64", sections=[SectionSpec(b".text", code)]).build()
-    detections = _detect(built.bytes(), with_content=False)
-    found = _by_name(detections, signature.name)
-    assert found.category == signature.category
-    assert found.confidence == pytest.approx(signature.confidence)
-    assert any("entry point matches" in text for text in found.evidence)
+def test_no_built_in_entry_point_byte_signatures():
+    # stub byte signatures of packers, protectors and compiler start-up code are not bundled (their usual
+    # sources are third-party signature collections); users can load their own through a signature file
+    assert not hasattr(sigdata, "ENTRY_SIGNATURES")
+    stub = bytes.fromhex("b84d59504b50c3") + b"\x90" * 16  # synthetic: mov eax, 'MYPK'; push eax; ret
+    data = PEBuilder(sections=[SectionSpec(b".text", stub)]).build().bytes()
+    assert _detect(data) == []
+    database = parse_user_database("[My stub]\nsignature = B8 4D 59 ?? ?? 50 C3\nep_only = true\n", "mine.txt")
+    found = detect_packer_compiler(parse_pe(data), data, user_signatures=database)
+    assert _by_name(found, "My stub").evidence == ("entry point matches a user signature from mine.txt",)
 
 
-def test_spec_upx_pattern():
-    code = bytes.fromhex("60BE00104000 8DBE00F0FFFF".replace(" ", "")) + b"\x57\x83\xcd\xff"
+def test_upx_by_its_section_names():
     detections = _detect(PEBuilder(sections=[SectionSpec(b"UPX0", b"", SCN_RWX, virtual_size=0x4000, raw_size=0),
-                                             SectionSpec(b"UPX1", code + b"\x00" * 100, SCN_RWX)],
+                                             SectionSpec(b"UPX1", b"\xc3" + b"\x00" * 100, SCN_RWX)],
                                    entry=(1, 0)).build().bytes())
     upx = _by_name(detections, "UPX")
     assert upx.category == CATEGORY_PACKER
-    # entry stub (0.9) and two section names (0.8 each): 1 - 0.1 * 0.2 * 0.2, capped at 0.99
-    assert upx.confidence == pytest.approx(0.99)
-    assert len(upx.evidence) == 3
-    assert "section named UPX0" in upx.evidence and "section named UPX1" in upx.evidence
+    # two section names (0.8 each): 1 - 0.2 * 0.2
+    assert upx.confidence == pytest.approx(0.96)
+    assert upx.evidence == ("section named UPX0", "section named UPX1")
 
 
 @pytest.mark.parametrize(
@@ -88,30 +87,21 @@ def test_every_section_signature(signature, alias):
     data = PEBuilder(sections=[SectionSpec(b".text", b"\xc3"), SectionSpec(alias.encode(), b"x", SCN_DATA)]).build().bytes()
     found = _by_name(_detect(data, with_content=False), signature.name)
     assert found.category == signature.category
-    assert found.evidence[0] == f"section named {alias}"
-    if alias in (".themida", ".winlice"):  # without an older entry stub these names mean Themida/WinLicense 3.x
-        assert found.evidence[1:] == (f"section named {alias} without an older entry stub (Themida/WinLicense 3.x)",)
-    else:
-        assert found.evidence == (f"section named {alias}",)
+    assert found.evidence == (f"section named {alias}",)
 
 
 def test_section_names_match_case_insensitively():
-    data = PEBuilder(sections=[SectionSpec(b".VMP0", b"\xc3")]).build().bytes()
-    assert "VMProtect" in _names(_detect(data))
+    data = PEBuilder(sections=[SectionSpec(b"upx1", b"\xc3")]).build().bytes()
+    assert "UPX" in _names(_detect(data))
 
 
-def test_blank_section_names_suggest_themida():
+def test_only_section_names_with_a_public_source_are_built_in():
+    names = {alias for signature in SECTION_SIGNATURES for alias in signature.section_names}
+    assert names == {"UPX0", "UPX1", "UPX2", ".ndata", ".wixburn", ".minfo", "._deh"}
+    # blank or unprintable names are an anomaly (unusual_section_names), not a detection
     blank = PEBuilder(sections=[SectionSpec(b"        ", b"\xc3"), SectionSpec(b"", b"x", SCN_DATA),
                                 SectionSpec(b".rsrc", b"r", SCN_DATA)]).build().bytes()
-    themida = _by_name(_detect(blank), "Themida/WinLicense")
-    assert themida.confidence == pytest.approx(0.4)
-    assert themida.category == CATEGORY_PROTECTOR
-    unprintable = PEBuilder(sections=[SectionSpec(b"\x01\x02abc", b"\xc3"), SectionSpec(b"\xffx", b"x", SCN_DATA)]).build()
-    assert "Themida/WinLicense" in _names(_detect(unprintable.bytes()))
-    single = PEBuilder(sections=[SectionSpec(b"", b"\xc3"), SectionSpec(b".data", b"x", SCN_DATA)]).build().bytes()
-    assert "Themida/WinLicense" not in _names(_detect(single))
-    spaced = PEBuilder(sections=[SectionSpec(b"a b", b"\xc3"), SectionSpec(b"c d", b"x", SCN_DATA)]).build().bytes()
-    assert "Themida/WinLicense" not in _names(_detect(spaced))
+    assert _detect(blank) == []
 
 
 def test_dotnet_by_header_and_by_import():
@@ -139,18 +129,18 @@ def test_visual_basic():
 
 def test_delphi_evidence():
     data = PEBuilder(
-        linker=(2, 25), timestamp=0x2A425E19,
-        sections=[SectionSpec(b"CODE", b"\xc3"), SectionSpec(b"DATA", b"SysInit\x00", SCN_DATA),
-                  SectionSpec(b".itext", b"\xc3")],
+        linker=(2, 25),
+        sections=[SectionSpec(b"CODE", b"\xc3"), SectionSpec(b"DATA", b"SysInit\x00", SCN_DATA)],
         imports=[("rtl120.bpl", ["@Sysinit@@InitExe$qqrpv"]), ("borlndmm.dll", ["GetMemory"])],
     ).build().bytes()
     delphi = _by_name(_detect(data), DELPHI)
     assert delphi.category == CATEGORY_COMPILER
     assert delphi.confidence == pytest.approx(0.99)
-    joined = " | ".join(delphi.evidence)
-    for text in (".itext", "CODE and DATA", "Borland package rtl120.bpl", "borlndmm.dll", "SysInit symbols",
-                 "unit name SysInit", "linker version 2.25", "0x2A425E19"):
-        assert text in joined
+    assert delphi.evidence == (
+        "imports the Borland package rtl120.bpl", "imports SysInit symbols from rtl120.bpl",
+        "imports borlndmm.dll (Borland memory manager)", "Delphi unit name SysInit",
+    )
+    # with Delphi evidence, linker version 2.x is not taken for GNU ld
     assert GCC_NAME not in _names(_detect(data))
 
 
@@ -276,11 +266,140 @@ def test_duplicate_evidence_counts_once():
     assert upx.confidence == pytest.approx(0.8)
 
 
-def test_foreign_content_and_other_borland_linker_versions():
-    data = PEBuilder(sections=[SectionSpec(b".itext", b"\xc3")], linker=(2, 30)).build().bytes()
+def test_foreign_content_and_linker_two_with_delphi_evidence():
+    data = PEBuilder(imports=[("borlndmm.dll", ["GetMemory"])], linker=(2, 30)).build().bytes()
     delphi = _by_name(_detect(data), DELPHI)
     assert all("linker version" not in text for text in delphi.evidence)
     assert GCC_NAME not in _names(_detect(data))
     # content that is not an MZ image (not the buffer the headers came from) is tolerated
     info = parse_pe(data)
     assert detect_packer_compiler(info, b"XX" + data[2:]) == detect_packer_compiler(info, data)
+
+
+# -- windowed content searches ------------------------------------------------------------------
+
+USER_CONTENT = (b"MYBUNDLE!", b"x" * 40, b"\x00\x01\x02 user marker")
+#: Literal needles the content checks search for (besides the markers): the .NET apphost, ConfuserEx, rustc paths
+#: and the Go build information.
+OTHER_NEEDLES = (signatures_module._DOTNET_BUNDLE, b"ConfuserEx v", b"/rustc/", b"\\rustc\\", b"\xff Go buildinf:")
+NEEDLES = tuple(marker.needle for marker in CONTENT_MARKERS) + OTHER_NEEDLES + USER_CONTENT
+#: Longest possible matches of the version expressions.
+VERSIONS = (
+    (signatures_module._ELECTRON_VERSION, signatures_module._ELECTRON_REACH,
+     b"Chrome/1234.123456.123456.123456 Electron/1234.123456.123456.123456"),
+    (signatures_module._GHC_VERSION, signatures_module._GHC_REACH,
+     b"GHC version" + b"\x00" * 16 + b"12.34.1234.1234\x00"),
+)
+
+
+def _span(match):
+    return None if match is None else (match.span(), match.groups())
+
+
+def test_the_reach_constants_cover_the_longest_matches():
+    try:
+        import re._parser as parser  # Python 3.11 and later
+    except ImportError:  # pragma: no cover - Python 3.10
+        import sre_parse as parser  # type: ignore[no-redef]
+    for pattern, reach, longest in VERSIONS:
+        assert reach >= parser.parse(pattern.pattern).getwidth()[1]
+        assert len(longest) == reach and pattern.fullmatch(longest)
+
+
+def test_matches_at_every_window_boundary(monkeypatch):
+    window = 64
+    monkeypatch.setattr(signatures_module, "SCAN_WINDOW", window)
+    find, search = signatures_module._find, signatures_module._search
+    for needle in NEEDLES + tuple(longest for _, _, longest in VERSIONS):
+        size = 4 * window + 2 * len(needle)
+        boundary = window * (1 + len(needle) // window)  # a window boundary with room for the whole needle before it
+        positions = {0, size - len(needle)} | {boundary - 1 - k for k in range(len(needle))}
+        for position in positions:
+            data = bytearray(b"~" * size)
+            data[position:position + len(needle)] = needle
+            data = bytes(data)
+            for low, high in ((0, None), (1, size), (window, size - 1), (position, position + len(needle)),
+                              (position + 1, None), (0, position + len(needle) - 1)):
+                assert find(data, needle, low, high) == data.find(needle, low, len(data) if high is None else high)
+            for pattern, reach, _ in VERSIONS:
+                assert _span(search(pattern, reach, data)) == _span(pattern.search(data)), (needle, position)
+
+
+def test_windowed_searches_equal_single_searches_on_random_buffers(monkeypatch):
+    rng = random.Random(1717)
+    find, search = signatures_module._find, signatures_module._search
+    longest = [item for _, _, item in VERSIONS]
+    for iteration in range(2000):
+        monkeypatch.setattr(signatures_module, "SCAN_WINDOW", rng.choice((1, 2, 3, 7, 16, 64, 1 << 20)))
+        data = bytearray(rng.choice(b"ab0. /\x00~") for _ in range(rng.randint(0, 600)))
+        for _ in range(rng.randint(0, 3)):
+            piece = rng.choice(NEEDLES + tuple(longest))
+            if rng.random() < 0.3:
+                piece = piece[:rng.randint(0, len(piece))]  # a cut-off match must stay unmatched
+            position = rng.randint(0, len(data))
+            data[position:position] = piece
+        data = bytes(data)
+        needle = rng.choice(NEEDLES)
+        low = rng.choice((0, 0, rng.randint(0, len(data) + 5)))
+        high = rng.choice((None, len(data), rng.randint(0, len(data) + 5)))
+        expected = data.find(needle, low, len(data) if high is None else high)
+        assert find(data, needle, low, high) == expected, iteration
+        for pattern, reach, _ in VERSIONS:
+            assert _span(search(pattern, reach, data, low, high)) == _span(
+                pattern.search(data, low, len(data) if high is None else high)), iteration
+
+
+def _user_database():
+    signatures = [{"name": f"User {index}", "content": needle.decode("latin-1")}
+                  for index, needle in enumerate(USER_CONTENT)]
+    return parse_user_database(json.dumps({"signatures": signatures}), "user.json")
+
+
+@pytest.mark.parametrize(
+    "needle, name",
+    [(marker.needle, marker.name) for marker in CONTENT_MARKERS if not marker.headers_only]
+    + [(needle, f"User {index}") for index, needle in enumerate(USER_CONTENT)],
+    ids=repr,
+)
+def test_detections_do_not_depend_on_the_window(monkeypatch, needle, name):
+    straddle = len(needle) // 2  # bytes of the needle before a window boundary
+    padding = 128 - straddle  # sections start at a multiple of 0x200, so the needle straddles section offset 128
+    data = PEBuilder(sections=[SectionSpec(b".text", b"\xc3"),
+                               SectionSpec(b".rdata", b"~" * padding + needle, SCN_DATA)]).build().bytes()
+    info = parse_pe(data)
+    database = _user_database()
+    whole = detect_packer_compiler(info, data, user_signatures=database)  # one window covers the small file
+    assert name in _names(whole)
+    monkeypatch.setattr(signatures_module, "SCAN_WINDOW", 64)
+    assert detect_packer_compiler(info, data, user_signatures=database) == whole
+
+
+def test_the_searched_part_of_a_large_file_is_copied_once(monkeypatch):
+    calls = []
+    real = signatures_module._scan
+
+    def counting(data):
+        calls.append(len(data))
+        return real(data)
+
+    monkeypatch.setattr(signatures_module, "_scan", counting)
+    monkeypatch.setattr(signatures_module, "MAX_MARKER_SCAN", 0x400)  # the file is "larger" than the scan limit
+    data = PEBuilder(clr=True, sections=[SectionSpec(b".text", b"\xc3" * 0x800)]).build().bytes()
+    assert len(data) > 0x400
+    detections = detect_packer_compiler(parse_pe(data), data, user_signatures=_user_database())
+    assert calls == [len(data)]
+    assert detections
+
+
+def test_content_searches_poll_between_windows(monkeypatch):
+    monkeypatch.setattr(signatures_module, "SCAN_WINDOW", 256)
+    data = b"\x00" * 1000 + b"needle"
+    calls = []
+    assert signatures_module._find(data, b"needle", poll=lambda: calls.append(1)) == 1000
+    assert len(calls) == 3  # before the 2nd, 3rd and 4th window
+    calls.clear()
+    assert signatures_module._find(b"short", b"needle", poll=lambda: calls.append(1)) == -1 and calls == []
+    calls.clear()
+    pattern, reach, longest = VERSIONS[0]
+    assert signatures_module._search(pattern, reach, data + longest, poll=lambda: calls.append(1)) is not None
+    assert len(calls) == 3  # the match starts in the 4th window

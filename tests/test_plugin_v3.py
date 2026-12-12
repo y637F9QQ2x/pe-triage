@@ -249,7 +249,7 @@ def test_an_unloadable_signature_file_is_shown_after_a_manual_run(plugin_env, tm
     title, text, icon = bn.MESSAGES[-1]
     assert icon == bn.MessageBoxIcon.WarningIcon
     assert text.startswith(f"The user signature file {str(tmp_path / 'missing.txt')!r} was not loaded: ")
-    assert "Triage used only the built-in signatures" in text
+    assert "Triage used only the built-in identifiers" in text
     assert "was not loaded" in task.report.user_signatures
 
 

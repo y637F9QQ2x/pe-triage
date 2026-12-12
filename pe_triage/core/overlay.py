@@ -1,9 +1,12 @@
 """What the data appended to a PE image (the overlay) is.
 
 :func:`classify_overlay` compares the start of the overlay with a table of
-file signatures (archives, installers, an appended PE image, PKCS#7 data,
-debug information) and looks for a few cookies in its first 64 KiB and its
-last 4 KiB (NSIS, Inno Setup, 7-Zip SFX configuration, PyInstaller).
+file signatures (archives, compressed data, documents, an appended PE image,
+PKCS#7 data, CodeView debug information) and looks for a few cookies in its
+first 64 KiB and its last 4 KiB (NSIS, Inno Setup, 7-Zip SFX configuration,
+PyInstaller).  Every signature is a magic number from the public
+specification of its format or from the tool's own documentation or source
+(see ``PROVENANCE.md``).
 """
 
 from __future__ import annotations
@@ -21,11 +24,16 @@ __all__ = [
     "PyInstallerCookie",
     "classify_overlay",
     "find_embedded_pe",
-    "parse_pyinstaller_cookie",
+    "find_pyinstaller_cookie",
+    "RESOURCE_PE_HEAD",
+    "resource_holds_pe",
 ]
 
 #: Bytes at the start of the overlay searched for embedded cookies.
 OVERLAY_SCAN = 0x10000
+#: Bytes of a resource that :func:`resource_holds_pe` reads: an ``MZ`` in the first 0x200 bytes, its
+#: ``e_lfanew`` (at most 0x1000) and the 4-byte ``PE\0\0`` signature always lie inside them.
+RESOURCE_PE_HEAD = 0x200 + 0x1000 + 4
 #: Bytes at the end of the file searched for the PyInstaller cookie.
 TAIL_SCAN = 0x1000
 PYINSTALLER_MAGIC = b"MEI\x0c\x0b\x0a\x0b\x0e"
@@ -42,9 +50,6 @@ MAGICS: Tuple[Tuple[bytes, str, str], ...] = (
     (b"BZh", "bzip2", "bzip2 data"),
     (b"\xfd7zXZ\x00", "xz", "xz data"),
     (b"zlb\x1a", "inno", "Inno Setup compressed data"),
-    (b"idska32\x1a", "inno", "Inno Setup data (idska32)"),
-    (b"FB09", "debug", "Borland TD32 debug information"),
-    (b"FB0A", "debug", "Borland TD32 debug information"),
     (b"NB09", "debug", "CodeView NB09 debug information"),
     (b"NB11", "debug", "CodeView NB11 debug information"),
     (b"%PDF", "pdf", "PDF document"),
@@ -57,20 +62,14 @@ _COOKIES: Tuple[Tuple[bytes, str, str], ...] = (
     (b"\xef\xbe\xad\xdeNullsoftInst", "nsis", "NSIS installer data"),
     (b"Inno Setup Setup Data (", "inno", "Inno Setup setup data"),
     (b";!@Install@!UTF-8!", "7z-sfx", "7-Zip SFX configuration"),
-    (b"InstallShield", "installshield", "InstallShield data"),
-    (b"Wise Installation Wizard", "wise", "Wise installer data"),
-    (b"***messages***", "rar-sfx", "WinRAR SFX messages"),
 )
 
 
 @dataclass(frozen=True)
 class PyInstallerCookie:
+    """Where the PyInstaller archive cookie (its magic) starts in the file; the cookie is not decoded."""
+
     offset: int
-    package_length: int
-    toc_offset: int
-    toc_length: int
-    python_version: str = ""
-    python_library: str = ""
 
 
 @dataclass(frozen=True)
@@ -99,30 +98,32 @@ def find_embedded_pe(data: bytes, limit: int = OVERLAY_SCAN) -> Optional[int]:
     return None
 
 
-def parse_pyinstaller_cookie(data: Buffer) -> Optional[PyInstallerCookie]:
-    """The PyInstaller CArchive cookie in the last 4 KiB of ``data`` (the whole file), if any.
+def resource_holds_pe(view: Buffer, offset: int, size: int) -> bool:
+    """True when the resource at file ``offset`` (``size`` bytes, clamped to the file) holds a PE image.
 
-    PyInstaller 2.1 and later write ``magic, length, toc offset, toc length,
-    python version, python library name`` (88 bytes, big-endian); older
-    versions write the first five fields only.
+    The image must start (``MZ``) in the first 0x200 bytes; only the first
+    :data:`RESOURCE_PE_HEAD` bytes are read, which is all :func:`find_embedded_pe`
+    can look at for such a start, so the result does not depend on the
+    resource's size beyond that.
     """
+    data = ByteReader(view).view
+    if offset < 0:
+        return False
+    available = max(0, min(size, len(data) - offset))
+    if available <= 0:
+        return False
+    head = bytes(data[offset:offset + min(available, RESOURCE_PE_HEAD)])
+    return find_embedded_pe(head, 0x200) is not None
+
+
+def find_pyinstaller_cookie(data: Buffer) -> Optional[PyInstallerCookie]:
+    """The PyInstaller archive cookie magic in the last 4 KiB of ``data`` (the whole file), if any."""
     view = ByteReader(data).view
     start = max(0, len(view) - TAIL_SCAN)
-    tail = bytes(view[start:])
-    position = tail.rfind(PYINSTALLER_MAGIC)
+    position = bytes(view[start:]).rfind(PYINSTALLER_MAGIC)
     if position < 0:
         return None
-    record = tail[position:]
-    if len(record) < 24:
-        return None
-    length, toc, toc_length, version = struct.unpack_from(">IIII", record, 8)
-    library = ""
-    if len(record) >= 88:
-        library = record[24:88].split(b"\x00", 1)[0].decode("latin-1", "replace")
-    text = ""
-    if 20 <= version < 1000:  # 27 = 2.7, 38 = 3.8, 312 = 3.12
-        text = f"{version // 100}.{version % 100}" if version >= 100 else f"{version // 10}.{version % 10}"
-    return PyInstallerCookie(start + position, length, toc, toc_length, text, library)
+    return PyInstallerCookie(start + position)
 
 
 def classify_overlay(data: Buffer, start: int, end: Optional[int] = None) -> OverlayInfo:
@@ -130,7 +131,7 @@ def classify_overlay(data: Buffer, start: int, end: Optional[int] = None) -> Ove
     view = ByteReader(data).view
     stop = len(view) if end is None else max(start, min(end, len(view)))
     head = bytes(view[start:min(stop, start + OVERLAY_SCAN)])
-    pyinstaller = parse_pyinstaller_cookie(view) if stop == len(view) else None
+    pyinstaller = find_pyinstaller_cookie(view) if stop == len(view) else None
     embedded = find_embedded_pe(head)
     if head.startswith(b"MZ") and embedded == 0:
         return OverlayInfo("pe", "PE image", 0, pyinstaller)
