@@ -48,6 +48,10 @@ __all__ = [
 REPORT_SCHEMA = 2
 #: Resources listed in a report at most (the largest ones).
 MAX_REPORTED_RESOURCES = 64
+#: Longest user-signature status kept (the stored state accepts no more).
+MAX_STATUS = 65536
+#: Bytes hashed between two cancellation polls.
+_HASH_CHUNK = 16 * 1024 * 1024
 
 Progress = Callable[[str], None]
 
@@ -228,12 +232,18 @@ class TriageReport:
         return clr_flag_names(self.clr_flags)
 
 
-def _hashes(view: memoryview) -> Tuple[str, str, str]:
-    return (
-        hashlib.md5(view, usedforsecurity=False).hexdigest(),
-        hashlib.sha1(view, usedforsecurity=False).hexdigest(),
-        hashlib.sha256(view).hexdigest(),
-    )
+def _hashes(view: memoryview, poll: Optional[Callable[[], None]] = None) -> Tuple[str, str, str]:
+    md5 = hashlib.md5(usedforsecurity=False)
+    sha1 = hashlib.sha1(usedforsecurity=False)
+    sha256 = hashlib.sha256()
+    for start in range(0, len(view), _HASH_CHUNK):
+        if poll is not None and start:
+            poll()
+        chunk = view[start:start + _HASH_CHUNK]
+        md5.update(chunk)
+        sha1.update(chunk)
+        sha256.update(chunk)
+    return md5.hexdigest(), sha1.hexdigest(), sha256.hexdigest()
 
 
 def _key(value: object) -> str:
@@ -314,10 +324,11 @@ def triage(
     content = data if isinstance(data, bytes) else bytes(view)
     if user_signatures is not None and not user_signature_status:
         user_signature_status = user_signatures.summary
+    user_signature_status = str(user_signature_status)[:MAX_STATUS]
     context = dict(triaged_at=moment, tool_version=str(tool_version), entropy_threshold=float(entropy_threshold),
                    user_signatures=str(user_signature_status))
     step("hashing the file")
-    md5, sha1, sha256 = _hashes(view)
+    md5, sha1, sha256 = _hashes(view, poll)
     base = dict(file_name=str(name), file_size=len(view), md5=md5, sha1=sha1, sha256=sha256, **context)
     step("parsing the PE headers")
     try:
@@ -328,7 +339,7 @@ def triage(
     entropies, file_entropy = range_entropies(content, [pe.section_raw_range(section) for section in pe.sections],
                                               poll)
     try:
-        computed: Optional[int] = compute_pe_checksum(content, checksum_field_offset(pe.e_lfanew))
+        computed: Optional[int] = compute_pe_checksum(content, checksum_field_offset(pe.e_lfanew), poll)
     except ParseError:
         computed = None
     step("decoding the Rich header, TLS directory and resources")

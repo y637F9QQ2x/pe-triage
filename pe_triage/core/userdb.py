@@ -51,6 +51,8 @@ MAX_USER_SIGNATURES = 20000
 MAX_SECTION_SCAN = 1024 * 1024
 #: Longest signature name kept.
 MAX_NAME = 200
+#: Longest first-problem text kept in the status line.
+MAX_PROBLEM = 200
 #: Categories a JSON signature may name ("user" is the default).
 USER_CATEGORIES: Tuple[str, ...] = ("packer", "protector", "compiler", "installer", "bundler", "tool", "user")
 DEFAULT_CONFIDENCE = 0.7
@@ -93,7 +95,8 @@ class _Collector:
     def skip(self, problem: str) -> None:
         self.skipped += 1
         if not self.first_problem:
-            self.first_problem = problem
+            text = str(problem)
+            self.first_problem = text if len(text) <= MAX_PROBLEM else text[:MAX_PROBLEM - 3] + "..."
 
     def add(self, signature: UserSignature) -> None:
         if len(self.signatures) >= MAX_USER_SIGNATURES:
@@ -182,7 +185,12 @@ def _json_signature(item: Any, index: int, found: _Collector) -> None:
     if pattern is None and not section.strip() and not content:
         found.skip(f"{name!r} has no entry, section or content")
         return
-    encoded = content.encode("utf-8")[:256]
+    try:
+        encoded = content.encode("utf-8")[:256]
+        section.encode("utf-8")
+    except UnicodeEncodeError:
+        found.skip(f"{name!r}: section and content must be valid Unicode text (no lone surrogates)")
+        return
     found.add(UserSignature(name, category, round(float(confidence), 2), pattern, ep_only, section.strip()[:8], encoded))
 
 

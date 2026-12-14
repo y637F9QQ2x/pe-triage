@@ -178,6 +178,11 @@ class _Cancelled(Exception):
     pass
 
 
+def _display(text: str) -> str:
+    """``text`` made safe for Binary Ninja's UTF-8 strings: lone surrogates (undecodable file names) are escaped."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _ui() -> bool:
     try:
         return bool(binaryninja.core_ui_enabled())
@@ -554,13 +559,13 @@ class BatchTask(BackgroundTaskThread):
                 self.cancelled_early = True
                 adapter.log("info", f"batch triage cancelled after {len(self.rows)} file(s)")
                 break
-            relative = os.path.relpath(path, self.folder)
+            relative = _display(os.path.relpath(path, self.folder))
             self.progress = f"PE Triage: {number}/{len(paths)} {relative}"
             data = self._read(path, relative)
             if data is None:
                 continue
             try:
-                report = triage(data, os.path.basename(path), entropy_threshold=self.config.entropy_threshold,
+                report = triage(data, _display(os.path.basename(path)), entropy_threshold=self.config.entropy_threshold,
                                 user_signatures=database, user_signature_status=status,
                                 tool_version=adapter.__version__, progress=self._poll)
             except _Cancelled:  # cancelled during this file: it is not listed (before the generic handler)
@@ -568,7 +573,7 @@ class BatchTask(BackgroundTaskThread):
                 adapter.log("info", f"batch triage cancelled after {len(self.rows)} file(s)")
                 break
             except Exception as exc:  # one file must not end the run (MemoryError included)
-                adapter.log("error", f"triage of {path} failed:\n{traceback.format_exc()}")
+                adapter.log("error", _display(f"triage of {path} failed:\n{traceback.format_exc()}"))
                 self.skipped.append((relative, f"triage failed: {type(exc).__name__}: {exc}"))
                 continue
             finally:

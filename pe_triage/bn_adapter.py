@@ -350,6 +350,8 @@ def load_state_detail(bv: Any) -> Tuple[Optional[TriageState], Optional[str]]:
         return state_from_json(raw), None
     except ParseError as exc:
         return None, str(exc)
+    except (ValueError, ArithmeticError, RecursionError) as exc:  # defence in depth: never wedge the commands
+        return None, f"{type(exc).__name__}: {exc}"
 
 
 def load_state(bv: Any) -> Optional[TriageState]:
@@ -377,15 +379,15 @@ def load_user_signatures(path: str) -> Tuple[Optional[UserDatabase], str]:
     try:
         info = os.stat(expanded)
         key = (os.path.abspath(expanded), int(info.st_mtime_ns), int(info.st_size))
-        if key in _SIGNATURE_CACHE:
-            database = _SIGNATURE_CACHE[key]
-            return database, database.summary
+        cached = _SIGNATURE_CACHE.get(key)
+        if cached is not None:
+            return cached, cached.summary
         if info.st_size > MAX_DATABASE_BYTES:
             raise ParseError(f"the file is larger than {MAX_DATABASE_BYTES // MIB} MiB")
         with open(expanded, "rb") as handle:
             raw = handle.read(MAX_DATABASE_BYTES + 1)
         database = parse_user_database(raw, os.path.basename(expanded))
-    except (OSError, ParseError) as exc:
+    except (OSError, ParseError, ValueError) as exc:
         status = f"user signature file {path!r} was not loaded: {exc}"
         log("warn", status)
         return None, status

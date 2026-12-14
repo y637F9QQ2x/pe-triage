@@ -259,7 +259,10 @@ def _float(obj: Dict[str, Any], key: str, where: str, low: float, high: float) -
     value = _get(obj, key, where)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ParseError(f"{where}: {key!r} must be a number")
-    value = float(value)
+    try:
+        value = float(value)
+    except OverflowError:
+        raise ParseError(f"{where}: {key!r} must be between {low} and {high}") from None
     if not math.isfinite(value) or not low <= value <= high:
         raise ParseError(f"{where}: {key!r} must be between {low} and {high}")
     return value

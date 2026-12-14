@@ -95,7 +95,7 @@ def test_package_init_holds_only_the_version():
 
     tree = _parse(os.path.join(PACKAGE, "__init__.py"))
     assert all(isinstance(node, (ast.Expr, ast.Assign)) for node in tree.body)
-    assert __version__ == "1.1.3"
+    assert __version__ == "1.1.4"
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=os.path.basename)

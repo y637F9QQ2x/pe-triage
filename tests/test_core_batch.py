@@ -32,7 +32,7 @@ def _result(**options) -> BatchResult:
     plain = triage(PEBuilder().build().bytes(), "a.exe", now=NOW)
     broken = triage(b"MZ" + b"\x00" * 10, "=cmd.exe", now=NOW)
     values = dict(folder="C:/samples", rows=(("a.exe", plain), ("sub/b.exe", packed), ("=cmd.exe", broken)),
-                  skipped=(("big.exe", "larger than the size limit"),), triaged_at=NOW, tool_version="1.1.3")
+                  skipped=(("big.exe", "larger than the size limit"),), triaged_at=NOW, tool_version="1.1.4")
     values.update(options)
     return BatchResult(**values)
 

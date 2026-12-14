@@ -63,6 +63,8 @@ MAX_VERSION_STRINGS = 64
 MAX_VERSION_VALUE = 1024
 #: Manifest bytes searched.
 MAX_MANIFEST = 65536
+#: Longest execution level kept (characters); the stored state accepts no more.
+MAX_LEVEL = 64
 
 _DIRECTORY = struct.Struct("<IIHHHH")
 _ENTRY = struct.Struct("<II")
@@ -319,4 +321,4 @@ def manifest_execution_level(data: bytes) -> Tuple[str, str]:
         text = raw.decode("utf-8", "replace")
     level = _element_attribute(text, _LEVEL)
     access = _element_attribute(text, _UI_ACCESS)
-    return (level.group(1) if level else "", access.group(1).lower() if access else "")
+    return (level.group(1)[:MAX_LEVEL] if level else "", access.group(1).lower()[:MAX_LEVEL] if access else "")

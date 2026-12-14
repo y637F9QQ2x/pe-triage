@@ -85,6 +85,10 @@ __all__ = [
 ]
 
 MAX_CONFIDENCE = 0.99
+#: Evidence strings kept per detection (the stored state accepts no more).
+MAX_EVIDENCE = 256
+#: User signatures checked between two cancellation polls.
+USER_POLL_EVERY = 64
 #: Content bytes searched for marker strings (the start of a larger file).
 MAX_MARKER_SCAN = 256 * 1024 * 1024
 #: Bytes one C-level search covers at most: longer buffers are searched in windows (overlapping by the
@@ -173,7 +177,7 @@ class _Collector:
             self._order.append(name)
             self._category[name] = category
             self._evidence[name] = []
-        if all(text != evidence for text, _ in self._evidence[name]):
+        if len(self._evidence[name]) < MAX_EVIDENCE and all(text != evidence for text, _ in self._evidence[name]):
             self._evidence[name].append((evidence, confidence))
 
     def has(self, name: str) -> bool:
@@ -526,7 +530,9 @@ def _check_user(pe: PEInfo, data: Optional[bytes], scan: Optional[bytes], chain:
         region = data[start:min(end, start + MAX_SECTION_SCAN)]
     names = {item.short_name.lower() for item in pe.sections}
     source = database.source or "the user signature file"
-    for signature in database.signatures:
+    for number, signature in enumerate(database.signatures):
+        if poll is not None and number and number % USER_POLL_EVERY == 0:
+            poll()
         evidence = ""
         if signature.pattern is not None:
             if signature.ep_only:
