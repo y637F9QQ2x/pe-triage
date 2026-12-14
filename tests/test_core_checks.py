@@ -526,7 +526,7 @@ def test_load_configuration_checks():
 # -- UPX ------------------------------------------------------------------------------------
 
 def test_upx_pack_header_is_not_checked():
-    # the UPX! pack header is described only in UPX's own source code, so it is not decoded or verified
+    # the UPX! pack header is not decoded or verified here (UPX Unpacker does that), so no upx anomaly is raised
     data = _clean(sections=[SectionSpec(b"UPX0", b"", SCN_RWX, virtual_size=0x4000, raw_size=0),
                             SectionSpec(b"UPX1", b"\xc3" + b"\x90" * 32, SCN_RWX)], entry=(1, 0)).build().bytes()
     assert not any(name.startswith("upx") for name in _names(_score(data)))

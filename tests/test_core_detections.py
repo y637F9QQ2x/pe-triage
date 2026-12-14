@@ -237,7 +237,7 @@ def test_upx_magic_and_section_names():
     found = _detect(bytes(data))
     upx = _by_name(found, "UPX")
     assert upx.evidence == ("section named UPX0", "section named UPX1", "UPX! magic in the PE headers")
-    # the pack header is not decoded (its layout is described only in UPX's own source code)
+    # the pack header is not decoded here (that is left to UPX Unpacker), so there is no "UPX (modified)"
     assert "UPX (modified)" not in _names(found)
 
 

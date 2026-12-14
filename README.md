@@ -546,19 +546,23 @@ Markdown table of the report tab.
   are recognised only by the anomalies packing causes (high entropy, few
   imports, writable and executable sections, an entry point outside the code
   section) and UPX by its section names and `UPX!` magic. Other packers and
-  protectors (and UPX with renamed sections) are not named unless a user
-  signature matches.
+  protectors (and UPX whose section names and `UPX!` magic were both
+  changed) are not named unless a user signature matches.
 - For the same reason, several identifications of earlier versions were
   removed: entry-point and start-up code signatures (packers, protectors, the
   Microsoft, Borland, Tiny C, Digital Mars, Free Pascal, PureBasic and other
   compilers' start-up routines), stub version ranges, the PECompact, MPRESS,
-  ASPack and Themida/WinLicense version heuristics, the decoding and checking
-  of UPX's pack header (and the `upx_modified` anomaly), proprietary .NET
+  ASPack and Themida/WinLicense version heuristics, proprietary .NET
   protector names, installer product strings, and the Visual Basic project
   header, Obsidium, Obfuscar, Crypto Obfuscator and Eazfuscator.NET checks.
-  They came from third-party signature collections or vendor code, could not
-  be traced to a public primary source, or (like UPX's pack header) are
-  described only in another project's source code.
+  They came from third-party signature collections or vendor code, or could
+  not be traced to a public primary source.
+- UPX's pack header is not decoded or checked. Earlier versions did both
+  (and reported the `upx_modified` anomaly); PE Anomaly Triage now stays a
+  general triage tool that recognises UPX by its section names and `UPX!`
+  magic, and leaves reading and validating the pack header and unpacking
+  the file to the separate
+  [UPX Unpacker](https://github.com/y637F9QQ2x/upx-unpacker) plugin.
 - Rich header product ids are shown as numbers: Microsoft publishes no table
   of their names, so none is bundled; the Rich header therefore no longer
   names the exact MSVC toolset, and its linker entry is not compared with the

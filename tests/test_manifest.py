@@ -93,7 +93,7 @@ def test_version(manifest):
     from pe_triage import __version__
 
     version = manifest["version"]
-    assert version == "1.1.2" == __version__
+    assert version == "1.1.3" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 
