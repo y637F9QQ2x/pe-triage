@@ -93,7 +93,7 @@ def test_version(manifest):
     from pe_triage import __version__
 
     version = manifest["version"]
-    assert version == "1.1.1" == __version__
+    assert version == "1.1.2" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 
@@ -155,7 +155,18 @@ def test_readme_credits_prior_art():
     readme = _read("README.md")
     assert "## Prior art" in readme
     section = " ".join(readme[readme.index("## Prior art"):readme.index("## Development")].split())  # unwrapped
-    for name in ("Detect It Easy", "PEiD", "pefile", "pestudio", "Manalyze", "Exeinfo PE"):
+    for name in (
+        "Triage Summary",
+        "capa explorer",
+        "Hyara",
+        "Obfuscation Detection",
+        "Detect It Easy",
+        "PEiD",
+        "pefile",
+        "pestudio",
+        "Manalyze",
+        "Exeinfo PE",
+    ):
         assert name in section, name
     assert "not affiliated with or endorsed by" in section and "No code from these projects is used" in section
     # no claim to be the first, only or best tool of its kind

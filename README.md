@@ -48,7 +48,8 @@ Markdown. Everything runs locally in pure Python; nothing is sent anywhere.
 - the decoded Rich header (product ids, builds and counts) with a check of
   its checksum and padding;
 - the import hash (imphash), computed the same way as pefile;
-- TLS callbacks, which it also turns into named functions;
+- TLS callbacks, which it also turns into named functions where the view
+  has none yet;
 - section, resource, overlay and whole-file entropy, the overlay type, the
   version information, the manifest's execution level, exports, the
   certificate table, the PE checksum and the PDB path.
@@ -104,7 +105,9 @@ In a PE view, **Triage file** also (as configured in the settings):
 - for every TLS callback, creates a function if there is none, names it
   `tls_callback_N` (N counted from 0, as in the report) if the address has no
   symbol, and adds the comment `TLS callback N (N+1 of M), runs before the
-  entry point`;
+  entry point`; in a PE view, Binary Ninja's PE loader has already created
+  functions named `_TLS_Entry_<n>` at the callbacks backed by file data, and
+  those names are kept;
 - adds `PE Triage` tags (listed in the Tags sidebar) at the entry point, its
   jump target, the TLS callbacks, high-entropy sections and resources that
   hold a PE image or a high-entropy payload.
@@ -556,9 +559,11 @@ Markdown table of the report tab.
   They came from third-party signature collections or vendor code, could not
   be traced to a public primary source, or (like UPX's pack header) are
   described only in another project's source code.
-- Rich header product ids are shown as numbers: there is no public table of
-  their names, so the Rich header no longer names the exact MSVC toolset, and
-  the Rich header's linker entry is not compared with the optional header.
+- Rich header product ids are shown as numbers: Microsoft publishes no table
+  of their names, so none is bundled; the Rich header therefore no longer
+  names the exact MSVC toolset, and its linker entry is not compared with the
+  optional header. Binary Ninja's Triage Summary view shows its own names for
+  these entries ("Compiler(s) Used").
 - Compiler detection covers the toolchains listed above. Several are found
   only by strings their run-time libraries carry, so a stripped or unusual
   build can be missed: Nim (run-time file names and messages, `NimMain`;
@@ -589,6 +594,34 @@ PE triage, packer and compiler identification and anomaly scoring are long
 established, and this plugin owes its ideas to the people who built and
 shared the tools below. We are grateful to them.
 
+- Binary Ninja itself (Vector 35 Inc.): its built-in
+  [Triage Summary](https://docs.binary.ninja/guide/index.html#triage-summary)
+  view gives a quick overview of a file: an entropy map and the average
+  entropy, the file size, MD5, SHA-1 and SHA-256, the PE header fields (among
+  them the stored checksum, the timestamp, the linker version and the
+  characteristics), the Rich header entries named by build number with their
+  object counts ("Compiler(s) Used"), the version information, and the
+  libraries, imports, exports, entry functions, sections, resources and
+  strings. `File > Open for Triage...` opens one or more selected files in
+  that view with faster default analysis options. Its PE loader decodes the
+  Rich header and creates functions named `_TLS_Entry_<n>` at the TLS
+  callbacks that are backed by file data. The source of both is public in
+  [binaryninja-api](https://github.com/Vector35/binaryninja-api) (the triage
+  view under the repository's MIT License, the PE loader in `view/pe` under
+  Apache-2.0).
+- [capa explorer](https://github.com/xusheng6/capa-explorer-binja) by
+  xusheng6, Apache-2.0: runs [capa](https://github.com/mandiant/capa), the
+  FLARE team's capability detector (Mandiant, Apache-2.0), on the open
+  binary in Binary Ninja and shows the features behind each match; capa's
+  rules include ones that identify compilers, packers and installers.
+- [Hyara](https://github.com/hyuunnn/Hyara) by Hyun Yi (hyuunnn), MIT
+  License: a YARA rule maker for Binary Ninja, IDA Pro, Cutter and Ghidra
+  that can add the file's imphash and Rich header hash, computed with
+  pefile, to a rule.
+- [Obfuscation Detection](https://github.com/mrphrazer/obfuscation_detection)
+  by Tim Blazytko (mrphrazer), GPL-2.0: Binary Ninja heuristics that find
+  obfuscated code and other interesting code constructs, with a utility that
+  computes the entropy of every section.
 - [Detect It Easy](https://github.com/horsicq/Detect-It-Easy) by hors
   (horsicq), MIT License: a mature, actively maintained detector of packers,
   protectors, compilers and installers, with a large, carefully curated
@@ -604,8 +637,9 @@ shared the tools below. We are grateful to them.
   proprietary with a free edition: a thorough first-look assessment of
   suspicious PE properties.
 - [Manalyze](https://github.com/JusticeRage/Manalyze) by Ivan Kwiatkowski
-  (JusticeRage), GPL-3.0: a static PE analyser with packer, anomaly and
-  signature plugins.
+  (JusticeRage), GPL-3.0: a static PE analyser whose plugins identify the
+  compiler, detect packers structurally and apply PEiD and ClamAV
+  signatures.
 - [Exeinfo PE](https://github.com/ExeinfoASL/ASL) by A.S.L, freeware: a
   long-standing detector of packers, protectors, compilers and .NET
   obfuscators.
@@ -613,16 +647,29 @@ shared the tools below. We are grateful to them.
   "Microsoft's Rich Signature (undocumented)" (NTCore) describes the Rich
   header.
 
-PE Anomaly Triage is a modest, partial helper that brings a first look into
-Binary Ninja (comments, tags and TLS callback functions in the view, the report
-stored in the database, folder triage). For identifying packers and
-protectors, the dedicated tools above remain far more complete, and we
-recommend them. No code from these projects is used; this implementation
-follows the public Microsoft PE/COFF and ECMA-335 documentation, and the only
-material taken from them is pefile's ordinal tables and the character rules
-of its imphash (MIT, with their notice), so that the hashes match.
-PE Anomaly Triage is not affiliated with or endorsed by any of these projects
-or their authors.
+PE Anomaly Triage is a modest, partial helper that works alongside Binary
+Ninja's own Triage Summary. Compared with that view, it adds an anomaly score
+from more than 100 named structural and statistical checks; compiler,
+run-time, installer and bundler identification with the evidence that matched;
+the imphash and the Rich header hash (both as pefile computes them) and a
+check of the Rich header's checksum and padding; the PE checksum recomputed
+and compared with the stored one; section, resource and overlay entropy
+against a configurable threshold, and the overlay type; optional PEiD-style
+user signatures; comments and tags in the binary view (TLS callbacks keep any
+function and name they already have, such as the loader's `_TLS_Entry_<n>`,
+and get a function or the name `tls_callback_N` only where one is missing);
+the report stored in the database and exported as JSON or Markdown; and folder
+triage, which ranks the PE files in a folder and its subfolders by anomaly
+score without opening them in Binary Ninja and exports the table as CSV, JSON
+or Markdown. For identifying packers and protectors, the dedicated detectors
+above, such as Detect It Easy and Exeinfo PE, remain far more complete, and we
+recommend them. No code from these projects is used (from Binary Ninja, the
+plugin uses only its public Python API); this implementation follows the
+public Microsoft PE/COFF and ECMA-335 documentation, and the only material
+taken from these projects is pefile's ordinal tables and the character rules
+of its imphash (MIT, with their notice), so that the hashes match. PE Anomaly
+Triage is not affiliated with or endorsed by any of these projects or their
+authors.
 
 ## Development
 
