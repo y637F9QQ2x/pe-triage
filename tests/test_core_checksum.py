@@ -81,3 +81,30 @@ def test_against_pefile_when_installed():
         ).build()
         data = built.bytes()
         assert compute_pe_checksum(data, built.checksum_offset) == pefile.PE(data=data).generate_checksum()
+
+
+# -- the big-integer remainder path equals the word sum ---------------------------------------
+
+@pytest.mark.parametrize("seed", range(30))
+def test_folded_sum_equals_the_folded_word_sum(seed):
+    rng = random.Random(1000 + seed)
+    data = memoryview(bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 5000))))
+    assert checksum_module._folded_sum(data) == checksum_module._fold(checksum_module._word_sum(data, "H"))
+
+
+@pytest.mark.parametrize("data", [b"", b"\x00", bytes(9), b"\xff\xff", b"\xff\xff" * 7, b"\xff", b"\x01\x00",
+                                  b"\xfe\xff\x01\x00", b"\xff\xff\x00"])
+def test_folded_sum_fold_edges(data):
+    # an all-zero buffer folds to 0; a non-zero sum that is a multiple of 0xFFFF folds to 0xFFFF, never 0
+    view = memoryview(data)
+    assert checksum_module._folded_sum(view) == checksum_module._fold(checksum_module._word_sum(view, "H"))
+
+
+def test_folded_sum_polls_between_chunks(monkeypatch):
+    monkeypatch.setattr(checksum_module, "_CHUNK", 4)
+    monkeypatch.setattr(checksum_module, "_POLL_EVERY", 2)
+    calls = []
+    data = memoryview(make_noise(55, 41))
+    assert checksum_module._folded_sum(data, lambda: calls.append(1)) == checksum_module._fold(
+        checksum_module._word_sum(data, "H"))
+    assert len(calls) == 5  # chunks 2, 4, 6, 8 and 10 of 11

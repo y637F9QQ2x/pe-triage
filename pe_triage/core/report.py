@@ -15,7 +15,7 @@ from .entropy import range_entropies, span_entropies
 from .entry import follow_entry
 from .errors import ParseError
 from .imphash import compute_imphash
-from .overlay import OverlayInfo, classify_overlay, resource_holds_pe
+from .overlay import OverlayInfo, classify_overlay, media_format, resource_holds_pe
 from .pe_parser import (
     DLL_CHARACTERISTICS,
     FILE_CHARACTERISTICS,
@@ -187,6 +187,8 @@ class TriageReport:
     resources_truncated: bool = False
     #: True when version strings, blocks or long values were left out of ``version_info``.
     version_info_truncated: bool = False
+    #: User ``content`` signatures left unchecked because the content search budget was used up.
+    user_content_unchecked: int = 0
 
     @property
     def ok(self) -> bool:
@@ -287,7 +289,8 @@ def _resources(pe, view: memoryview, threshold: float, poll: Optional[Callable[[
         if resource_holds_pe(view, entry.offset, entry.size):  # type: ignore[arg-type]  # as embedded_pe_in_resource
             kind = "PE image"
         elif end > start and value >= threshold and (isinstance(entry.type, str) or entry.type == RT_RCDATA):
-            kind = "high entropy"
+            # as high_entropy_resource: a known compressed format (an image, audio, a font) is named instead
+            kind = media_format(view, start, end - start) or "high entropy"
         summaries.append(ResourceSummary(entry.type_name, _key(entry.name), entry.language, entry.data_rva,
                                          entry.size, round(value, 3), kind))
     return tuple(summaries), version, level, version_truncated
@@ -367,8 +370,9 @@ def triage(
     chain = follow_entry(pe, content)
     overlay = classify_overlay(content, pe.overlay_offset) if pe.overlay_offset is not None else OverlayInfo()
     step("matching packer and compiler signatures")
+    unchecked: List[int] = []
     detections = detect_packer_compiler(pe, content, user_signatures=user_signatures, chain=chain, overlay=overlay,
-                                        poll=poll)
+                                        poll=poll, unchecked=unchecked)
     step("scoring anomalies")
     anomalies = score_anomalies(pe, content, moment, entropy_threshold, section_entropies=entropies,
                                 computed_checksum=computed, file_name=str(name), chain=chain, overlay=overlay,
@@ -441,5 +445,6 @@ def triage(
         exports_truncated=exports.truncated if exports is not None else False,
         resources_truncated=pe.resources.truncated if pe.resources is not None else False,
         version_info_truncated=version_truncated,
+        user_content_unchecked=sum(unchecked),
         **base,  # type: ignore[arg-type]
     )

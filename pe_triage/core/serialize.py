@@ -175,6 +175,7 @@ def report_to_dict(report: TriageReport) -> Dict[str, Any]:
         "exports_truncated": report.exports_truncated,
         "resources_truncated": report.resources_truncated,
         "version_info_truncated": report.version_info_truncated,
+        "user_content_unchecked": report.user_content_unchecked,
     }
 
 
@@ -486,6 +487,8 @@ def report_from_dict(value: Any) -> TriageReport:
         resources_truncated=later("resources_truncated", False, lambda: _bool(obj, "resources_truncated", where)),
         version_info_truncated=later("version_info_truncated", False,
                                      lambda: _bool(obj, "version_info_truncated", where)),
+        user_content_unchecked=later("user_content_unchecked", 0,
+                                     lambda: _int(obj, "user_content_unchecked", where, U32)),
     )
 
 

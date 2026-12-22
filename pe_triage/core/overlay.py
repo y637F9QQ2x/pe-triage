@@ -25,8 +25,11 @@ __all__ = [
     "classify_overlay",
     "find_embedded_pe",
     "find_pyinstaller_cookie",
+    "decode_pyinstaller_cookie",
     "RESOURCE_PE_HEAD",
     "resource_holds_pe",
+    "MEDIA_MAGICS",
+    "media_format",
 ]
 
 #: Bytes at the start of the overlay searched for embedded cookies.
@@ -57,6 +60,23 @@ MAGICS: Tuple[Tuple[bytes, str, str], ...] = (
     (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "ole", "OLE compound file (MSI or Office document)"),
 )
 
+# (magic at the start of a resource, offset of a second magic or -1, second magic, format name): images, audio,
+# video, fonts and binary MOF data, whose high entropy is the format's own compression, not a hidden payload
+MEDIA_MAGICS: Tuple[Tuple[bytes, int, bytes, str], ...] = (
+    (b"\x89PNG\r\n\x1a\n", -1, b"", "PNG image"),
+    (b"\xff\xd8\xff", -1, b"", "JPEG image"),
+    (b"GIF87a", -1, b"", "GIF image"),
+    (b"GIF89a", -1, b"", "GIF image"),
+    (b"RIFF", 8, b"WEBP", "WebP image"),
+    (b"RIFF", 8, b"WAVE", "WAVE audio"),
+    (b"RIFF", 8, b"AVI ", "AVI video"),
+    (b"OggS", -1, b"", "Ogg media"),
+    (b"ID3", -1, b"", "MP3 audio (ID3 tag)"),
+    (b"wOFF", -1, b"", "WOFF font"),
+    (b"wOF2", -1, b"", "WOFF2 font"),
+    (b"FOMB", -1, b"", "binary MOF data"),
+)
+
 # (cookie anywhere in the first OVERLAY_SCAN bytes, kind, description)
 _COOKIES: Tuple[Tuple[bytes, str, str], ...] = (
     (b"\xef\xbe\xad\xdeNullsoftInst", "nsis", "NSIS installer data"),
@@ -65,11 +85,47 @@ _COOKIES: Tuple[Tuple[bytes, str, str], ...] = (
 )
 
 
+#: The PyInstaller cookie after its magic: archive length, table of contents offset and length, Python version
+#: (big-endian), then the 64-byte Python library name (PyInstaller 3 and later; older cookies end before it).
+_COOKIE_FIELDS = struct.Struct(">IIii")
+_COOKIE_LIBRARY = 64
+
+
 @dataclass(frozen=True)
 class PyInstallerCookie:
-    """Where the PyInstaller archive cookie (its magic) starts in the file; the cookie is not decoded."""
+    """Where the PyInstaller archive cookie (its magic) starts in the file, and what it says when it decodes.
+
+    ``python_version`` is empty when the fields after the magic are not a
+    consistent cookie (the archive would start before the file, its table of
+    contents would lie outside it, or the Python version is not 2.x or 3.x).
+    """
 
     offset: int
+    python_version: str = ""
+    python_library: str = ""
+    archive_length: int = 0
+    toc_offset: int = 0
+    toc_length: int = 0
+
+
+def decode_pyinstaller_cookie(data: Buffer, offset: int) -> PyInstallerCookie:
+    """The cookie whose magic starts at ``offset``; only the offset when its fields are not consistent."""
+    reader = ByteReader(data)
+    bare = PyInstallerCookie(offset)
+    start = offset + len(PYINSTALLER_MAGIC)
+    if offset < 0 or not reader.contains(start, _COOKIE_FIELDS.size):
+        return bare
+    length, toc_offset, toc_length, version = _COOKIE_FIELDS.unpack_from(reader.view, start)
+    raw = reader.read_upto(start + _COOKIE_FIELDS.size, _COOKIE_LIBRARY)
+    library = raw.split(b"\x00", 1)[0] if len(raw) == _COOKIE_LIBRARY and b"\x00" in raw else b""
+    if library and not all(0x21 <= value < 0x7F for value in library):
+        library = b""
+    end = start + _COOKIE_FIELDS.size + (_COOKIE_LIBRARY if library else 0)  # the archive ends with the cookie
+    major, minor = divmod(version, 100) if version >= 100 else divmod(version, 10)
+    if not (major in (2, 3) and 0 <= minor < 100 and end - length >= 0 and length >= end - offset
+            and 0 < toc_length and toc_offset + toc_length <= length):
+        return bare
+    return PyInstallerCookie(offset, f"{major}.{minor}", library.decode("ascii"), length, toc_offset, toc_length)
 
 
 @dataclass(frozen=True)
@@ -116,14 +172,26 @@ def resource_holds_pe(view: Buffer, offset: int, size: int) -> bool:
     return find_embedded_pe(head, 0x200) is not None
 
 
+def media_format(view: Buffer, offset: int, size: int) -> str:
+    """The name of the media format (:data:`MEDIA_MAGICS`) the ``size`` bytes at ``offset`` start with ("" if none)."""
+    data = ByteReader(view).view
+    if offset < 0 or offset >= len(data):
+        return ""
+    head = bytes(data[offset:offset + max(0, min(size, 16))])
+    for magic, second_at, second, name in MEDIA_MAGICS:
+        if head.startswith(magic) and (second_at < 0 or head[second_at:second_at + len(second)] == second):
+            return name
+    return ""
+
+
 def find_pyinstaller_cookie(data: Buffer) -> Optional[PyInstallerCookie]:
-    """The PyInstaller archive cookie magic in the last 4 KiB of ``data`` (the whole file), if any."""
+    """The PyInstaller archive cookie in the last 4 KiB of ``data`` (the whole file), if any, decoded."""
     view = ByteReader(data).view
     start = max(0, len(view) - TAIL_SCAN)
     position = bytes(view[start:]).rfind(PYINSTALLER_MAGIC)
     if position < 0:
         return None
-    return PyInstallerCookie(start + position)
+    return decode_pyinstaller_cookie(view, start + position)
 
 
 def classify_overlay(data: Buffer, start: int, end: Optional[int] = None) -> OverlayInfo:

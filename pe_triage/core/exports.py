@@ -16,8 +16,8 @@ from .reader import ByteReader
 
 __all__ = ["MAX_EXPORTS", "MAX_ORDINALS", "ExportedFunction", "ExportDirectory", "parse_export_directory"]
 
-#: Exported functions read at most.
-MAX_EXPORTS = 0x4000
+#: Exported functions read at most (every possible ordinal).
+MAX_EXPORTS = 0x10000
 #: NumberOfFunctions above this cannot be valid (ordinals are 16-bit).
 MAX_ORDINALS = 0x10000
 #: Longest export or forwarder name read.
@@ -50,6 +50,8 @@ class ExportDirectory:
     problems: Tuple[str, ...] = ()
     #: True when more exports are declared than :data:`MAX_EXPORTS` (``functions`` is then a lower bound).
     truncated: bool = False
+    #: The entries of ``problems`` that say :data:`MAX_EXPORTS` was reached (a plugin limit, not damage).
+    limits: Tuple[str, ...] = ()
 
     @property
     def forwarded(self) -> Tuple[ExportedFunction, ...]:
@@ -81,8 +83,10 @@ def parse_export_directory(reader: ByteReader, offset_of: OffsetOf, rva: int, si
     if names > count:
         problems.append(f"NumberOfNames ({names}) is larger than NumberOfFunctions ({count})")
     read_count = min(count, MAX_EXPORTS)
+    limits: List[str] = []
     if count > MAX_EXPORTS and count <= MAX_ORDINALS:
-        problems.append(f"{count} exports declared; only the first {MAX_EXPORTS} are read")
+        limits.append(f"{count} exports declared; only the first {MAX_EXPORTS} are read")
+        problems.append(limits[-1])
     names_by_index: Dict[int, str] = {}
     cut_names = 0
     for index in range(min(names, MAX_EXPORTS)):
@@ -122,4 +126,4 @@ def parse_export_directory(reader: ByteReader, offset_of: OffsetOf, rva: int, si
         problems.append(f"{cut_forwarders} forwarder string(s) are not terminated within {MAX_EXPORT_NAME} bytes "
                         "and are cut short")
     return ExportDirectory(rva, size, name or "", stamp, base, count, names, tuple(exported), tuple(problems),
-                           count > MAX_EXPORTS)
+                           count > MAX_EXPORTS, tuple(limits))

@@ -91,8 +91,8 @@ is enabled for PE views and for views of files that start with `MZ`.
 | Plugins > PE Triage > Show stored report | Opens the report stored by the last run (headless: logs it as text). If the stored report cannot be read, the message says why. |
 | Plugins > PE Triage > Export report as JSON... | Writes the stored report to a JSON file. |
 | Plugins > PE Triage > Export report as Markdown... | Writes the stored report as a Markdown document. |
-| Plugins > PE Triage > Clear annotations... | Asks first, then removes the PE Triage comment lines, tags and the stored report. Comments and tags can be restored with Undo; the stored report only by triaging again. Functions and names created for TLS callbacks are kept. |
-| Plugins > PE Triage > Triage folder... | Asks for a folder and triages every PE file in it and its subfolders (at most 5000 files; further files and unreadable subfolders are listed as skipped) without opening them; shows a table sorted by anomaly score. Nothing is written to any database or file. A file whose triage fails (for example with `MemoryError`) is listed as skipped with the reason and the run goes on; an error that stops the run is shown in a message box, and the files triaged until then are still listed (also after a cancel). |
+| Plugins > PE Triage > Clear annotations... | Asks first, then removes the PE Triage comment lines, tags and the stored report. When the stored report cannot be read (corrupt, or written by a newer version), the `[PE Triage]` comment lines and `PE Triage` tags are looked up in the whole view instead. The message counts only the lines and tags that were actually removed. Comments and tags can be restored with Undo; the stored report only by triaging again. Functions and names created for TLS callbacks are kept. |
+| Plugins > PE Triage > Triage folder... | Asks for a folder and triages every PE file in it and its subfolders (at most 5000 files; the first further file and unreadable subfolders are listed as skipped, and the summary says how many further files, at least, were not examined; files that do not start with `MZ` are ignored and counted) without opening them; shows a table sorted by anomaly score. Nothing is written to any database or file. A file whose triage fails (for example with `MemoryError`) is listed as skipped with the reason and the run goes on; an error that stops the run is shown in a message box, and the files triaged until then are still listed (also after a cancel). |
 | Plugins > PE Triage > Export folder triage... | Writes the table of the last folder triage of this session to a file: CSV (one row per file, all detections and anomalies; cells that a spreadsheet would read as a formula are prefixed with `'`), JSON (`"format": "pe-triage-batch"`) or Markdown, chosen by the extension of the file name (CSV without one). Enabled once a folder has been triaged; the table is kept until Binary Ninja exits. |
 
 In a PE view, **Triage file** also (as configured in the settings):
@@ -110,7 +110,8 @@ In a PE view, **Triage file** also (as configured in the settings):
   those names are kept;
 - adds `PE Triage` tags (listed in the Tags sidebar) at the entry point, its
   jump target, the TLS callbacks, high-entropy sections and resources that
-  hold a PE image or a high-entropy payload.
+  hold a PE image or a high-entropy payload (not images, audio, fonts or
+  binary MOF data of a recognised format).
 
 Existing comment text, functions and symbols are never replaced; only lines
 starting with `[PE Triage]` and tags of the `PE Triage` type are added or
@@ -126,7 +127,10 @@ and its hashes.
 
 The report header names the triage time, the PE Triage version, the entropy
 threshold and the user signature file that were used, so a stored report shows
-whether it is still current.
+whether it is still current. When a limit cut a search short, the header also
+says so (content markers searched only in the first 256 MiB of a larger file,
+user content signatures left unchecked by the search budget), and the same
+notes are logged at warn level, together with an incomplete imphash.
 
 ## Settings
 
@@ -178,11 +182,17 @@ Sections with blank or unprintable names are reported by the anomaly
 |---|---|
 | .NET assembly | a valid CLR header (0.9; the evidence names the runtime, metadata version and flags); together with a valid CLR header, imports `mscoree.dll!_CorExeMain` or `_CorDllMain` (0.9). The import alone is no evidence: native code can import the stub to pass for .NET, which raises the anomaly `mscoree_import_without_clr` instead |
 | .NET mixed-mode assembly | the CLR header's ILONLY flag is clear (0.6; native code, C++/CLI or precompiled; NATIVE_ENTRYPOINT is named) |
+| .NET ReadyToRun | the CLR header's ManagedNativeHeader points at a ReadyToRun header (signature `RTR`; 0.9, with the format version): the assembly carries precompiled native code |
 | Visual Basic 6, Visual Basic 5 | imports `MSVBVM60.DLL` or `MSVBVM50.DLL` (0.9) |
 | Delphi / C++Builder | imports a Borland package (`*.bpl`, 0.7), `borlndmm.dll` (0.6) or a `SysInit@@` symbol (0.8) |
 | GCC (MinGW/Cygwin) | imports a GCC runtime DLL: `libgcc_s_dw2-1.dll`, `libgcc_s_seh-1.dll`, `libgcc_s_sjlj-1.dll`, `libstdc++-6.dll`, `libwinpthread-1.dll` (0.7); linker major version 2 (GNU ld) when there is no Delphi evidence (0.4) |
 | Clang/LLVM | imports `libc++.dll` or `libunwind.dll` (0.7); linker version 14.0 without a Rich header, as lld-link writes it (0.5, only when the file content is available) |
 | Rust | imports the Rust standard library `std-<hash>.dll` (0.8) |
+| Swift | imports the Swift runtime `swiftCore.dll` (0.8) |
+| Intel C++/Fortran | imports the Intel math libraries `libmmd.dll` or `svml_dispmd.dll` (0.6) |
+| Intel Fortran | imports the Intel Fortran runtime `libifcoremd.dll` (0.8) |
+| GNU Fortran | imports the GNU Fortran runtime `libgfortran-<N>.dll` (0.8) |
+| .NET Native AOT | exports `DotNetRuntimeDebugHeader`, the debugger header of the Native AOT runtime (0.9) |
 | Microsoft Visual C++ | a Rich header (0.7, only Microsoft's linker writes one); the Visual Studio release for the linker version when a Rich header is present (0.2); imports of an MSVC runtime: `MSVCR70`-`MSVCR120`, `MSVCP70`-`MSVCP140`, `VCRUNTIME140`, `VCRUNTIME140_1` (0.6, with the Visual Studio version) |
 | Go | linker version 3.0 together with other Go evidence (0.4) |
 
@@ -211,20 +221,28 @@ the `ConfuserEx v` version string (ConfuserEx, 0.9, with the version).
 |---|---|
 | py2exe | a resource of type `PYTHONSCRIPT` (0.9), starting with py2exe's header bytes `12 34 56 78` (0.6) |
 | AutoHotkey | a resource named `>AUTOHOTKEY SCRIPT<` (0.95) |
+| Node.js single executable | a resource named `NODE_SEA_BLOB`, where Node.js injects the application blob (0.9) |
 | NSIS, Inno Setup, 7-Zip SFX, WinRAR SFX (a RAR archive), ZIP self-extractor, CAB self-extractor (WiX Burn bootstrapper with a `.wixburn` section), PyInstaller | the overlay type (0.5-0.9; Inno Setup with its version) |
+| PyInstaller | a consistent archive cookie at the end of the file (0.9, with the Python version, the Python library name and the archive and table-of-contents sizes) |
 
 Version information that names an installer:
 
 | Detection | Category | Confidence | Version information key |
 |---|---|---|---|
-| Squirrel installer | installer | 0.9 | `SquirrelAwareVersion` |
+| Squirrel installer | installer | 0.3 | `SquirrelAwareVersion` |
+
+The key marks a Squirrel-aware application, which can be an installed app
+updated through Squirrel as well as its installer, so the detection is only a
+hint and its evidence says so.
 
 The overlay is identified from its first bytes (ZIP, 7-Zip, RAR, CAB, gzip,
 bzip2, xz, Inno Setup `zlb\x1a`, CodeView debug information, PDF, PNG,
 OLE/MSI, DER/PKCS#7, a PE image, a shebang line followed by a ZIP archive as
 script launchers append it), from cookies in its first 64 KiB (NSIS, Inno
 Setup, 7-Zip SFX configuration) and from the PyInstaller cookie magic in the
-last 4 KiB of the file (the cookie is not decoded); the type is shown in the
+last 4 KiB of the file (the cookie is decoded: archive length, table of
+contents offset and length, Python version and library name, checked for
+consistency before they are shown); the type is shown in the
 report and in the `overlay` finding. The report's Overlay row uses the same
 accounting as that finding: bytes that are only the certificate table (as in
 every Authenticode-signed file), the COFF symbol table, debug data or
@@ -234,7 +252,8 @@ and otherwise the size of the appended data is named besides them.
 
 ### Content markers and versions
 
-These byte strings are searched in the first 256 MiB of the file:
+These byte strings are searched in the first 256 MiB of the file (the report
+header says so when the file is larger):
 
 | Detection | Category | Confidence | Searched in | Marker |
 |---|---|---|---|---|
@@ -263,7 +282,8 @@ These byte strings are searched in the first 256 MiB of the file:
 | Inno Setup | installer | 0.9 | the file | `Inno Setup Setup Data (` |
 | Inno Setup | installer | 0.85 | the file | `rDlPtS` |
 | 7-Zip SFX | installer | 0.9 | the file | `;!@Install@!UTF-8!` |
-| Node.js single executable | bundler | 0.9 | the file | `NODE_SEA_BLOB` |
+| Node.js single executable | bundler | 0.9 | the file | `NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2:1` (the fuse flipped when a blob is injected) |
+| Node.js single executable | bundler | 0.2 | the file | `NODE_SEA_BLOB` (also in every Node.js and Electron build without a blob, so only a hint) |
 | pkg (Node.js) | bundler | 0.9 | the file | `pkg/prelude/bootstrap.js` |
 | nexe (Node.js) | bundler | 0.9 | the file | `<nexe~~sentinel>` |
 | Electron | bundler | 0.6 | the file | `electron.asar` |
@@ -322,7 +342,10 @@ JSON format (`entry` takes a pattern as above, `section` a section name,
 ```
 
 Files up to 8 MiB and 20,000 signatures are read; a loaded file is cached
-until it changes.
+until it changes. Every distinct `content` string is searched once (signatures
+that share it share the result); one triage searches at most 64 GiB in total
+for them, and the number of `content` signatures left unchecked when that
+budget is used up is shown in the report header and logged at warn level.
 
 ## Anomaly checks
 
@@ -340,7 +363,7 @@ summarised in one line.
 |---|---|---|
 | `no_sections` | high | the image has no sections |
 | `many_sections` | medium | more than 96 sections declared |
-| `wx_section` | high | a section is both writable and executable |
+| `wx_section` | high, low for a driver's discardable `INIT` section | a section is both writable and executable (older WDK linkers mark a driver's discardable `INIT` section so; the detail says so) |
 | `unusual_section_names` | low | sections with blank or unprintable names |
 | `duplicate_section_names` | low | several sections share a stored name |
 | `section_flags_unusual` | medium | `.rsrc`, `.reloc`, `.idata`, `.edata`, `.pdata`, `.bss` or `.tls` executable, or `.text`/`CODE` writable (writable and executable sections are `wx_section`; `.data` and `.rdata` may hold merged code) |
@@ -358,7 +381,7 @@ summarised in one line.
 | `size_of_headers_too_small` | medium | SizeOfHeaders ends before the section table |
 | `size_of_headers_unaligned` | low | SizeOfHeaders is not a multiple of FileAlignment |
 | `invalid_alignment` | medium | FileAlignment or SectionAlignment not a power of two, SectionAlignment below FileAlignment, or FileAlignment outside 0x200-0x10000 |
-| `header_sizes_inconsistent` | low | with a Rich header (Microsoft link.exe): SizeOfCode or SizeOfInitializedData far from the sum of the sections, or BaseOfCode in no code section |
+| `header_sizes_inconsistent` | low | with a Rich header (Microsoft link.exe): SizeOfCode or SizeOfInitializedData far from the sum of the sections, or BaseOfCode in no code section (not checked for native images such as the kernel) |
 | `machine_magic_mismatch` | high | a 64-bit Machine with a PE32 header or a 32-bit Machine with a PE32+ header |
 | `optional_header_size_unusual` | medium | SizeOfOptionalHeader larger than standard (a gap before the section table); smaller values are `malformed_structure` |
 | `not_executable_image` | medium | IMAGE_FILE_EXECUTABLE_IMAGE is clear |
@@ -368,6 +391,7 @@ summarised in one line.
 | `e_lfanew_unaligned` | low | e_lfanew is not a multiple of 4 |
 | `unusual_directory_count` | low | NumberOfRvaAndSizes is not 16 |
 | `malformed_structure` | low | a structural problem found while parsing, for example a section table or import table cut off by the end of the file (up to 10, then a summary) |
+| `parser_limit_reached` | info | a limit of PE Triage was reached (more than 8192 imported functions, 4096 import or delay-import descriptors, 65536 exports, or 4096 resources or 16384 resource directory entries): the affected count is a lower bound ("at least N"); this is not damage to the file |
 
 ### Data directories, imports and exports
 
@@ -379,9 +403,9 @@ summarised in one line.
 | `directory_in_headers` | low | a directory other than the bound imports lies in the headers |
 | `directories_overlap` | low | two directories overlap (the IAT and bound imports excepted) |
 | `reserved_directory_used` | low, medium for #15 | the architecture or reserved directory, or the global-pointer directory on x86/x64/ARM64, is set |
-| `imports_in_packer_section` | medium if writable, low otherwise | the import directory or IAT lies in an executable section that is writable or not named like a code section (`.text`, `CODE`, driver `INIT` and `PAGE` sections are expected) |
+| `imports_in_packer_section` | medium if writable, low otherwise (also for a driver's discardable `INIT` section) | the import directory or IAT lies in an executable section that is writable or not named like a code section (`.text`, `CODE`, driver `INIT` and `PAGE` sections are expected) |
 | `few_imports_high_entropy` | high | fewer than 10 imported functions (delay-loaded ones included) and a high-entropy section other than the resources (not for .NET) |
-| `no_imports` | medium, low for DLLs | code but no imported or delay-loaded functions (not for .NET or resource-only images) |
+| `no_imports` | medium, low for DLLs | code but no imported or delay-loaded functions (not for .NET, resource-only images, or boot and EFI applications) |
 | `dynamic_import_resolution` | low | imports (or delay-loads) LoadLibrary* and GetProcAddress with fewer than 20 functions in total |
 | `dll_without_exports` | low | a DLL (not .NET, not resource-only) exports nothing |
 | `export_outside_image` | medium | exports point into the headers or outside every section |
@@ -389,7 +413,7 @@ summarised in one line.
 | `proxy_dll` | low | all exports are forwarded (as in proxy DLLs used for DLL hijacking) |
 | `forwarded_exports` | info | some exports are forwarded |
 | `export_name_mismatch` | info | the export directory names another DLL than the file |
-| `export_table_malformed` | medium | NumberOfFunctions above 65536, more names than functions, or unreadable tables |
+| `export_table_malformed` | medium | NumberOfFunctions above 65536, more names than functions, or unreadable tables (reaching the export limit alone is `parser_limit_reached`) |
 
 ### Entry point, TLS, checksum and timestamps
 
@@ -437,10 +461,11 @@ summarised in one line.
 | `clr_metadata_unusual` | medium | duplicate, non-standard or extra metadata streams, `#~` together with `#-`, streams beyond the metadata |
 | `clr_native_entry_point` | info | NATIVE_ENTRYPOINT is set |
 | `high_entropy_section` | medium if executable, low otherwise | section entropy at or above `pe_triage.entropyThreshold` |
-| `high_entropy_resource` | low | RCDATA or custom resources of at least 4 KiB with high entropy (one finding listing them) |
+| `high_entropy_resource` | low | RCDATA or custom resources of at least 4 KiB with high entropy (one finding listing them), other than images, audio, fonts and binary MOF data of a recognised format |
+| `compressed_media_resource` | info | such resources that start with the magic number of a compressed media format (PNG, JPEG, GIF, WebP, WAVE, AVI, Ogg, MP3 with an ID3 tag, WOFF, WOFF2, binary MOF): their entropy is the format's own compression; the report's Note column names the format |
 | `embedded_pe_in_resource` | high | a resource holds a PE image |
 | `resource_loop` | high | the resource tree contains a loop |
-| `resource_tree_malformed` | medium | resource directories or data that are not backed by file data, too deep or too many |
+| `resource_tree_malformed` | medium | resource directories or data that are not backed by file data or too deep (reaching the resource limit alone is `parser_limit_reached`) |
 | `original_filename_mismatch` | info | the version information's OriginalFilename differs from the file name (not for hash-named files) |
 | `manifest_requires_admin` | info | the manifest requests `requireAdministrator` or `highestAvailable` |
 | `overlay` | low, medium when at least 4 KiB with high entropy | data after the image other than the certificate table, the COFF symbol table and debug data; the detail names the overlay type |
@@ -458,7 +483,7 @@ summarised in one line.
 |---|---|---|
 | `aslr_without_relocations` | medium for DLLs, low otherwise | DYNAMIC_BASE is set but there are no base relocations or IMAGE_FILE_RELOCS_STRIPPED is set |
 | `dll_without_relocations` | low | a DLL without base relocations |
-| `mitigations_disabled` | low | with a Rich header and linker 10 or later: DYNAMIC_BASE or NX_COMPAT not set (not for drivers and .NET) |
+| `mitigations_disabled` | low | with a Rich header and linker 10 or later: DYNAMIC_BASE or NX_COMPAT not set (not for drivers, .NET, or boot and EFI applications) |
 | `force_integrity_unsigned` | info | FORCE_INTEGRITY is set but there is no embedded signature (a catalog signature must cover the file) |
 | `guard_cf_inconsistent` | low | GUARD_CF is set but the load configuration's GuardFlags do not mark the image as instrumented |
 | `no_seh_with_handlers` | low | x86: NO_SEH is set but the load configuration lists SafeSEH handlers |
@@ -482,7 +507,9 @@ summarised in one line.
   Mandiant's, 2014): names lower-cased, `.dll`, `.ocx` and `.sys` removed,
   imports by ordinal named through pefile's tables for `oleaut32.dll`,
   `ws2_32.dll` and `wsock32.dll` and as `ord<N>` otherwise, and the same names
-  skipped. Delay-load imports are not part of it, as in pefile.
+  skipped. Delay-load imports are not part of it, as in pefile. When the
+  import table exceeds the parser limits, the Imphash row marks the value as
+  incomplete (it covers only the imports read).
 - **Checksum**: the algorithm of imagehlp's `CheckSumMappedFile`.
 - **TLS callbacks**: read from the TLS directory's zero-terminated callback
   array (at most 256). Arrays that are filled in at run time are not visible in
@@ -507,7 +534,8 @@ file. **Export report as Markdown...** writes the report as shown in the
 report tab. Stored and exported documents are read back with strict checks;
 documents of schema 1 (PE Triage 1.0) are still read, and a corrupt or newer
 document is reported with the reason. Fields added later (such as
-`reproducible_build`, `overlay_unexplained` and `overlay_explained`) are
+`reproducible_build`, `overlay_unexplained`, `overlay_explained` and
+`user_content_unchecked`) are
 optional when reading; for reports stored before them the reproducible-build
 flag is taken from the `reproducible_build` finding and the overlay is shown
 without the breakdown. Reports stored by earlier versions keep the detections
@@ -518,8 +546,10 @@ they were made with until the file is triaged again.
 `sha1`, `sha256`, `imphash`; skipped files have an empty score and the reason
 in `status`), as JSON (`"format": "pe-triage-batch"`, `"schema": 1`, with the
 folder, triage time, PE Triage version, user signature status, whether the
-run was cancelled or stopped, the files and the skipped files) or as the
-Markdown table of the report tab.
+run was cancelled or stopped, the files, the skipped files, `not_examined`
+(at least how many further files the file limit left out) and `not_pe` (files
+without an MZ header)) or as the Markdown table of the report tab. In CSV,
+the skipped row of the first file beyond the limit names the further count.
 
 ## Robustness and security
 
@@ -528,7 +558,7 @@ Markdown table of the report tab.
   from the file behind the view, the folder you choose and the signature file
   you configure. No file is ever deleted.
 - The parsers use a bounds-checked reader and hard limits: 2048 sections, 4096
-  import and delay-import descriptors, 8192 imported functions, 16384 exports,
+  import and delay-import descriptors, 8192 imported functions, 65536 exports,
   4096 resources (three levels, loop detection), 512-byte names, 64 debug
   entries, 256 TLS callbacks, 32 metadata streams, 16 certificate entries, four
   entry-point jumps, a 64 KiB window for the Rich header, 16 MiB for stored
@@ -573,12 +603,14 @@ Markdown table of the report tab.
   build can be missed: Nim (run-time file names and messages, `NimMain`;
   `.nim.c` names appear only with debug information), GHC/Haskell (the RTS
   information table and RTS option messages; programs that replace the RTS
-  are missed). Other compilers (for example Intel C++, Tiny C, Digital Mars,
-  Free Pascal, Pelles C, Swift, Kotlin/Native, Ada/GNAT and Fortran compilers)
-  are not detected, apart from the linker they used.
+  are missed). Swift, Intel C++/Fortran and GNU Fortran are recognised only by
+  the run-time DLLs they import, so statically linked programs are missed.
+  Other compilers (for example Tiny C, Digital Mars, Free Pascal, Pelles C,
+  Kotlin/Native and Ada/GNAT) are not detected, apart from the linker they
+  used.
 - Versions: only the tools listed under "with the version" above report one.
-- PyInstaller is recognised by its cookie magic only; the cookie is not
-  decoded, so the Python version is not reported.
+- PyInstaller's cookie is decoded (the Python version and library name and the
+  archive sizes); the archive itself is not unpacked or listed.
 - The Authenticode certificate is parsed structurally, not verified.
 - The imphash matches pefile for well-formed import tables (checked on 2,200
   Windows and toolchain binaries during development). pefile discards some

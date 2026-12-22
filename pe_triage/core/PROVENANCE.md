@@ -47,10 +47,10 @@ documentation text), and the matching code is this project's own.
 | GHC (Haskell) | the `+RTS --info` table, the RTS option messages, `GHC version` | GHC User's Guide and RTS source (BSD-3-Clause) |
 | Zig | `ZIG_DEBUG_COLOR` (UTF-16) | Zig standard library, `std.io.tty` before 2023 (MIT) |
 | Watcom C/C++ | `Open Watcom` | Open Watcom C run-time start-up code (Sybase Open Watcom Public License; only the name is used) |
-| PyInstaller | archive cookie magic `MEI\014\013\012\013\016` | PyInstaller source (GPL-2.0-or-later with the bootloader exception; only the magic is used, the cookie is not decoded) |
+| PyInstaller | archive cookie magic `MEI\014\013\012\013\016` and the cookie layout after it (archive length, table of contents offset and length, Python version, 64-byte Python library name, big-endian) | PyInstaller documentation of the CArchive format and its source (GPL-2.0-or-later with the bootloader exception; only the magic and the field layout are used, no code) |
 | Inno Setup | `Inno Setup Setup Data (`, `rDlPtS`, `zlb\x1a` | Inno Setup source, `Projects/Src/Shared.Struct.pas` (Inno Setup License) |
 | 7-Zip SFX | `;!@Install@!UTF-8!`; the 7z signature | 7-Zip documentation, `DOC/installer.txt` and `DOC/7zFormat.txt` of the LZMA SDK (public domain) |
-| Node.js single executable | `NODE_SEA_BLOB` | Node.js documentation, Single executable applications (MIT) |
+| Node.js single executable | resource name `NODE_SEA_BLOB`; the fuse `NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2` flipped to `:1` | Node.js documentation, Single executable applications (MIT) |
 | pkg (Node.js) | `pkg/prelude/bootstrap.js` | vercel/pkg source (MIT) |
 | nexe (Node.js) | `<nexe~~sentinel>` | nexe source (MIT) |
 | Electron | `electron.asar`; the `Chrome/x Electron/y` user agent | Electron documentation (MIT) |
@@ -64,6 +64,11 @@ documentation text), and the matching code is this project's own.
 | Visual Basic 5, Visual Basic 6 | `MSVBVM50.DLL`, `MSVBVM60.DLL` | Microsoft documentation of the Visual Basic run-time |
 | Microsoft Visual C++ | run-time DLL names; linker versions and their Visual Studio releases and dates (`toolsets.py`) | Microsoft Learn (C run-time files, MSVC version numbers, Visual Studio release history) |
 | Clang/LLVM | `libc++.dll`, `libunwind.dll`; linker version 14.0 written by lld-link | LLVM documentation and source (Apache-2.0 with LLVM exception) |
+| Swift | run-time DLL `swiftCore.dll` | Swift documentation for Windows and the Swift runtime source (Apache-2.0 with Runtime Library Exception) |
+| Intel C++/Fortran, Intel Fortran | run-time DLLs `libmmd.dll`, `svml_dispmd.dll`, `libifcoremd.dll` | Intel documentation of the redistributable libraries of the Intel C++ and Fortran compilers |
+| GNU Fortran | run-time DLL `libgfortran-<N>.dll` | GCC documentation of the GNU Fortran run-time library (libgfortran) |
+| .NET ReadyToRun | the ReadyToRun header signature `RTR` (0x00525452) reached through the CLR header's ManagedNativeHeader | dotnet/runtime, `docs/design/coreclr/botr/readytorun-format.md` (MIT) |
+| .NET Native AOT | the export `DotNetRuntimeDebugHeader` | dotnet/runtime, the Native AOT runtime source (`src/coreclr/nativeaot/Runtime/DebugHeader.cpp`, MIT) |
 
 Overlay magic numbers (`overlay.py`): ZIP (PKWARE APPNOTE), 7-Zip
 (`7zFormat.txt`), RAR (RARLAB technote), Microsoft cabinet ([MS-CAB]), gzip
@@ -74,6 +79,16 @@ symbol specification), DER/PKCS#7 data (ITU-T X.690, RFC 2315), a shebang line
 followed by a ZIP archive (PEP 441), and PE images (Microsoft PE/COFF
 specification). The overlay cookies (NSIS, Inno Setup, 7-Zip SFX) are listed
 in the table above.
+
+Media magic numbers (`overlay.py`, `MEDIA_MAGICS`; resources that start with
+one are named in the report instead of being counted as high-entropy
+payloads): PNG (the PNG specification), JPEG (ITU-T T.81 and the JFIF
+specification), GIF (the GIF87a and GIF89a specifications), WebP, WAVE and AVI
+in a RIFF container (Google's WebP container specification and Microsoft's
+RIFF documentation), Ogg (RFC 3533), MP3 with an ID3v2 tag (the ID3v2
+specification), WOFF and WOFF2 (the W3C recommendations) and binary MOF data
+(`FOMB`, written by Microsoft's `mofcomp -B`; the format is documented by the
+bmfdec project, github.com/pali/bmfdec, GPL-2.0; only the magic is used).
 
 ## `toolsets.py`: linker release dates
 

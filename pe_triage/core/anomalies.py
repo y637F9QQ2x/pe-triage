@@ -26,7 +26,7 @@ from .entropy import entropy_of_counts, histogram, range_entropies, span_entropi
 from .entry import EntryChain, follow_entry
 from .errors import ParseError
 from .loadconfig import GUARD_CF_INSTRUMENTED, XP_COMPATIBLE_SIZE
-from .overlay import OverlayInfo, classify_overlay, resource_holds_pe
+from .overlay import OverlayInfo, classify_overlay, media_format, resource_holds_pe
 from .pe_parser import (
     DIR_ARCHITECTURE,
     DIR_BASERELOC,
@@ -123,6 +123,13 @@ _MACHINES_64 = frozenset({0x8664, 0xAA64, 0x0200, 0xA641, 0x5064})
 _MSVC_RUNTIMES = ("msvcr", "msvcp", "vcruntime")
 _HASH_LENGTHS = frozenset({32, 40, 64})
 _BOOT_SUBSYSTEMS = frozenset({10, 11, 12, 13, 16})
+#: IMAGE_SUBSYSTEM_NATIVE (drivers, the kernel, the HAL and native applications).
+_NATIVE_SUBSYSTEM = 1
+#: IMAGE_SCN_MEM_DISCARDABLE: the section is freed after initialisation (a driver's INIT section).
+_SCN_MEM_DISCARDABLE = 0x02000000
+#: Appended to findings about a driver's discardable INIT section that is writable and executable.
+_DRIVER_INIT_NOTE = ("; it is the discardable INIT section of a driver, which older WDK linkers mark writable and "
+                     "executable and the kernel frees after DriverEntry")
 
 
 @dataclass(frozen=True)
@@ -158,6 +165,12 @@ def _label(section: Section) -> str:
 
 def _is_driver(pe: PEInfo) -> bool:
     return pe.optional_header.subsystem == 1 or any(dll.name.lower() in _DRIVER_IMPORTS for dll in pe.imports)
+
+
+def _driver_init(pe: PEInfo, section: Section) -> bool:
+    """True for the discardable ``INIT`` section of a driver (older WDK linkers make it writable and executable)."""
+    return (_is_driver(pe) and section.short_name.lower() == "init"
+            and bool(section.characteristics & _SCN_MEM_DISCARDABLE))
 
 
 def _extent(section: Section) -> int:
@@ -295,7 +308,11 @@ class _Checks:
         image_end = 0
         for section in pe.sections:
             if section.writable and section.executable:
-                self.add("wx_section", SEVERITY_HIGH, f"section {_label(section)} is writable and executable")
+                if _driver_init(pe, section):
+                    self.add("wx_section", SEVERITY_LOW,
+                             f"section {_label(section)} is writable and executable{_DRIVER_INIT_NOTE}")
+                else:
+                    self.add("wx_section", SEVERITY_HIGH, f"section {_label(section)} is writable and executable")
             stored = section.raw_name.rstrip(b"\x00")
             if not stored.strip(b" ") or not all(0x20 <= value < 0x7F for value in stored):
                 odd_names.append(_label(section))
@@ -491,8 +508,10 @@ class _Checks:
         if data and not plausible(header.size_of_initialized_data, data):
             problems.append(f"SizeOfInitializedData {_hex(header.size_of_initialized_data)} does not match "
                             "the initialized-data sections")
-        if code and not any(s.virtual_address <= header.base_of_code < s.virtual_address + max(_extent(s), 1)
-                            for s in code):
+        # the kernel and other native images do not keep BaseOfCode in a code section (ntoskrnl.exe), so the
+        # sub-check is skipped for them; the size checks still apply
+        if code and header.subsystem != _NATIVE_SUBSYSTEM and not any(
+                s.virtual_address <= header.base_of_code < s.virtual_address + max(_extent(s), 1) for s in code):
             problems.append(f"BaseOfCode {_hex(header.base_of_code)} lies in no code section")
         if problems:
             self.add("header_sizes_inconsistent", SEVERITY_LOW, "; ".join(problems) + " (typical of packers)")
@@ -548,9 +567,12 @@ class _Checks:
                 continue
             standard = section.short_name.lower() in _IMPORT_CODE_NAMES
             if section.writable or not standard:
-                self.add("imports_in_packer_section", SEVERITY_MEDIUM if section.writable else SEVERITY_LOW,
+                init = _driver_init(pe, section)
+                self.add("imports_in_packer_section",
+                         SEVERITY_MEDIUM if section.writable and not init else SEVERITY_LOW,
                          f"the {directory.name} directory lies in executable{' and writable' if section.writable else ''} "
-                         f"section {_label(section)} (packer stubs keep their small import table there)")
+                         f"section {_label(section)} (packer stubs keep their small import table there)"
+                         + (_DRIVER_INIT_NOTE if init else ""))
                 break
 
     # -- entry point ------------------------------------------------------
@@ -681,7 +703,8 @@ class _Checks:
             self.add("few_imports_high_entropy", SEVERITY_HIGH,
                      f"only {count} imported function(s){delayed} and section {_label(hottest[1])} has entropy "
                      f"{hottest[0]:.2f} (typical of packed files)")
-        elif count == 0 and (pe.entry_point or any(section.executable for section in pe.sections)):
+        elif count == 0 and (pe.entry_point or any(section.executable for section in pe.sections)) \
+                and pe.optional_header.subsystem not in _BOOT_SUBSYSTEMS:  # boot and EFI applications import nothing
             self.add("no_imports", SEVERITY_LOW if pe.is_dll else SEVERITY_MEDIUM,
                      "the image has code but imports no functions")
         names = [function.name or "" for dll in pe.all_imports for function in dll.functions]
@@ -876,8 +899,11 @@ class _Checks:
             if pe.is_dll and not pe.is_dotnet and not _resource_only(pe):
                 self.add("dll_without_exports", SEVERITY_LOW, "the DLL exports nothing")
             return
-        if exports.problems:
+        damage = [text for text in exports.problems if text not in exports.limits]
+        if damage:  # the cap notice stays in the detail, so a shortened detail still says exports were left out
             self.add("export_table_malformed", SEVERITY_MEDIUM, "; ".join(exports.problems[:4]))
+        for text in exports.limits:
+            self._limit(f"export directory: {text}")
         local = [item for item in exports.functions if item.forwarder is None]
         outside = [item for item in local if pe.section_for_rva(item.rva) is None]
         if outside:
@@ -911,8 +937,12 @@ class _Checks:
         if loops:
             self.add("resource_loop", SEVERITY_HIGH, loops[0])
         others = [text for text in tree.problems if "loop" not in text]
-        if others:
+        # a stopped walk puts its cap notice first; the cap alone is a plugin limit, not damage to the tree
+        limit = tree.problems[0] if tree.truncated and tree.problems else None
+        if any(text != limit for text in others):
             self.add("resource_tree_malformed", SEVERITY_MEDIUM, _first_four(others))
+        if limit is not None:
+            self._limit(f"resource tree: {limit}")
         view = self.reader.view
         ranges = []
         for entry in tree.entries:
@@ -931,7 +961,22 @@ class _Checks:
         if ranges:
             # only the bytes of these resources are counted, at most once each (overlapping resources included)
             values = span_entropies(view, [span for _, span in ranges], self.poll)
-            hot = [(entry, value) for (entry, _), value in zip(ranges, values) if value >= self.threshold]
+            hot = []
+            media = []
+            for (entry, (low, high)), value in zip(ranges, values):
+                if value < self.threshold:
+                    continue
+                kind = media_format(view, low, high - low)
+                if kind:
+                    media.append((entry, value, kind))  # a format's own compression, not a hidden payload
+                else:
+                    hot.append((entry, value))
+            if media:
+                shown = ", ".join(f"{entry.label} ({kind}, {entry.size} bytes, {value:.2f})"
+                                  for entry, value, kind in media[:6])
+                self.add("compressed_media_resource", SEVERITY_INFO,
+                         f"{len(media)} RCDATA or custom resource(s) with high entropy hold images, audio, fonts or "
+                         f"other data of a known compressed format: {shown}" + (", ..." if len(media) > 6 else ""))
             if hot:
                 shown = ", ".join(f"{entry.label} ({entry.size} bytes, {value:.2f})" for entry, value in hot[:6])
                 self.add("high_entropy_resource", SEVERITY_LOW,
@@ -975,7 +1020,8 @@ class _Checks:
         modern = self.rich_header is not None and pe.optional_header.major_linker_version >= 10
         missing = [name for bit, name in ((DLLCHAR_DYNAMIC_BASE, "DYNAMIC_BASE"), (DLLCHAR_NX_COMPAT, "NX_COMPAT"))
                    if not flags & bit]
-        if modern and missing and not _is_driver(pe) and not pe.is_dotnet:
+        if (modern and missing and not _is_driver(pe) and not pe.is_dotnet
+                and pe.optional_header.subsystem not in _BOOT_SUBSYSTEMS):  # boot and EFI applications
             self.add("mitigations_disabled", SEVERITY_LOW,
                      f"{' and '.join(missing)} not set although linker {pe.optional_header.linker_version} enables "
                      "them by default (turned off on purpose)")
@@ -1012,8 +1058,16 @@ class _Checks:
 
     # -- parser warnings ------------------------------------------------------
 
+    def _limit(self, detail: str) -> None:
+        """A parser cap was reached: the counts it affects are lower bounds (the report says "at least")."""
+        self.add("parser_limit_reached", SEVERITY_INFO,
+                 f"{detail} (a limit of PE Triage, not damage to the file; the count is a lower bound)")
+
     def warnings(self) -> None:
-        warnings = self.pe.warnings
+        limits = self.pe.limits
+        for text in limits:
+            self._limit(f"imports: {text}")
+        warnings = [text for text in self.pe.warnings if text not in limits]
         for warning in warnings[:MAX_WARNING_ANOMALIES]:
             self.add("malformed_structure", SEVERITY_LOW, warning)
         if len(warnings) > MAX_WARNING_ANOMALIES:

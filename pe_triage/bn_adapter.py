@@ -31,7 +31,7 @@ from .core.annotate import (
 )
 from .core.anomalies import DEFAULT_ENTROPY_THRESHOLD
 from .core.errors import ParseError
-from .core.render import ViewContext, render_markdown, render_text, summary_line
+from .core.render import ViewContext, imphash_note, limit_notes, render_markdown, render_text, summary_line
 from .core.report import TriageReport, triage
 from .core.serialize import TriageState, state_from_json, state_to_json
 from .core.userdb import MAX_DATABASE_BYTES, UserDatabase, parse_user_database
@@ -221,6 +221,10 @@ class ApplyResult:
         return text
 
 
+#: Resource kinds (report Note column) that get a tag: a PE image or a high-entropy payload.
+_TAGGED_RESOURCE_KINDS = ("PE image", "high entropy")
+
+
 def _tag_points(bv: Any, report: TriageReport) -> List[Tuple[int, str]]:
     """``(view address, text)`` for every place that gets a ``PE Triage`` tag."""
     points: List[Tuple[int, str]] = []
@@ -241,7 +245,7 @@ def _tag_points(bv: Any, report: TriageReport) -> List[Tuple[int, str]]:
             add(report.image_base + section.virtual_address,
                 f"section {section.name} has entropy {section.entropy:.2f} (compressed or encrypted data)")
     for item in report.resources:
-        if item.kind:
+        if item.kind in _TAGGED_RESOURCE_KINDS:  # not resources of a known media format
             add(report.image_base + item.rva, f"resource {item.type}/{item.name}/{item.language}: {item.kind}")
     return points
 
@@ -411,6 +415,15 @@ def load_user_signatures(path: str) -> Tuple[Optional[UserDatabase], str]:
     return database, database.summary
 
 
+def log_limits(report: TriageReport) -> None:
+    """Log at warn level every search or hash that a limit left incomplete (the report says the same)."""
+    notes = limit_notes(report)
+    if imphash_note(report):
+        notes.append(f"The imphash is {imphash_note(report)}.")
+    for note in notes:
+        log("warn", f"{report.file_name or 'file'}: {note}")
+
+
 def run_triage(
     bv: Any,
     options: AnnotateOptions = AnnotateOptions(),
@@ -444,6 +457,7 @@ def run_triage(
         user_signature_status=status,
         tool_version=__version__,
     )
+    log_limits(report)
     if progress is not None:
         progress("annotating the view")
     previous = load_state(bv)
@@ -479,11 +493,16 @@ def clear_annotations(bv: Any) -> ClearResult:
     state, problem = load_state_detail(bv)
     if state is None and problem is None:
         return ClearResult(False)
+    if state is not None:
+        comment_addresses: List[int] = list(state.comments)
+        tag_addresses: List[int] = list(state.tags)
+    else:  # the stored state is unreadable: find the plugin's own comment lines and tags in the whole view
+        comment_addresses, tag_addresses = _annotated_addresses(bv)
     comments = 0
     tags = 0
-    if state is not None and (state.comments or state.tags):
+    if comment_addresses or tag_addresses:
         with _undo_group(bv):
-            for address in state.comments:
+            for address in comment_addresses:
                 existing = bv.get_comment_at(address) or ""
                 cleaned = strip_comment(existing)
                 if cleaned != existing:
@@ -491,11 +510,31 @@ def clear_annotations(bv: Any) -> ClearResult:
                     comments += 1
             remover = getattr(bv, "remove_user_data_tags_of_type", None)
             if remover is not None:
-                for address in state.tags:
-                    remover(address, TAG_TYPE)
-                    tags += 1
+                for address in tag_addresses:
+                    if _has_triage_tag(bv, address):  # count only tags that are there
+                        remover(address, TAG_TYPE)
+                        tags += 1
     bv.remove_metadata(STATE_KEY)
     return ClearResult(True, comments, tags)
+
+
+def _has_triage_tag(bv: Any, address: int) -> bool:
+    """True when a ``PE Triage`` tag is at ``address`` (assumed when the view cannot list its tags)."""
+    getter = getattr(bv, "get_tags_at", None)
+    if getter is None:
+        return True
+    return any(getattr(getattr(tag, "type", None), "name", None) == TAG_TYPE for tag in getter(address))
+
+
+def _annotated_addresses(bv: Any) -> Tuple[List[int], List[int]]:
+    """Addresses with a PE Triage comment line, and with a ``PE Triage`` tag, anywhere in ``bv``."""
+    comments = getattr(bv, "address_comments", None) or {}
+    with_lines = sorted(int(address) for address, text in comments.items()
+                        if text and strip_comment(str(text)) != str(text))
+    getter = getattr(bv, "get_tags", None)
+    tagged = sorted({int(address) for address, tag in (getter() if getter is not None else ())
+                     if getattr(getattr(tag, "type", None), "name", None) == TAG_TYPE})
+    return with_lines, tagged
 
 
 def view_context(bv: Any, state: Optional[TriageState] = None) -> Optional[ViewContext]:

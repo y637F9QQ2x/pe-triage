@@ -14,7 +14,7 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 import binaryninja
 from binaryninja import (
@@ -66,6 +66,8 @@ DEFAULT_MAX_MIB = 256
 MAX_MAX_MIB = 4096
 #: Files a batch run triages at most.
 MAX_BATCH_FILES = 5000
+#: Names counted at most after MAX_BATCH_FILES (no file is opened), so the summary can say "at least N".
+MAX_COUNTED_FILES = 1_000_000
 
 _NOT_PERSISTED = ["SettingsProjectScope", "SettingsResourceScope"]
 
@@ -498,6 +500,10 @@ class BatchTask(BackgroundTaskThread):
         self.show = show
         self.rows: List[Tuple[str, TriageReport]] = []
         self.skipped: List[Tuple[str, str]] = []
+        #: Files after the first one beyond MAX_BATCH_FILES (counted, never opened; a lower bound).
+        self.not_examined = 0
+        #: Regular files that do not start with MZ (not PE files, ignored).
+        self.not_pe = 0
         self.signature_status = ""
         self.signature_problem = ""
         self.cancelled_early = False
@@ -519,17 +525,28 @@ class BatchTask(BackgroundTaskThread):
             self.skipped.append((self._relative(error.filename or self.folder),
                                  f"folder not read: {error.strerror or error}"))
 
-        for directory, subdirectories, files in os.walk(self.folder, onerror=unreadable):
+        walk = os.walk(self.folder, onerror=unreadable)
+        for directory, subdirectories, files in walk:
             subdirectories.sort()
-            for name in sorted(files):
+            for position, name in enumerate(sorted(files)):
                 path = os.path.join(directory, name)
                 if len(paths) >= MAX_BATCH_FILES:
                     self.skipped.append((self._relative(path),
                                          f"not examined: the folder holds more than {MAX_BATCH_FILES} files "
                                          "(this and later files were skipped)"))
+                    self._count_rest(len(files) - position - 1, walk)
                     return paths
                 paths.append(path)
         return paths
+
+    def _count_rest(self, count: int, walk: Iterator[Tuple[str, List[str], List[str]]]) -> None:
+        """Count the files after the first one beyond the limit (names only, up to MAX_COUNTED_FILES)."""
+        for _, subdirectories, files in walk:
+            if count >= MAX_COUNTED_FILES or self.cancelled:
+                break
+            subdirectories.sort()
+            count += len(files)
+        self.not_examined = min(count, MAX_COUNTED_FILES)
 
     def _read(self, path: str, relative: str) -> Optional[bytes]:
         limit = self.config.max_bytes
@@ -542,6 +559,7 @@ class BatchTask(BackgroundTaskThread):
                 return None
             with open(path, "rb") as handle:
                 if handle.read(2) != b"MZ":
+                    self.not_pe += 1
                     return None
                 handle.seek(0)
                 data = handle.read(limit + 1)  # bounded: the file may have grown since the size check
@@ -614,7 +632,7 @@ class BatchTask(BackgroundTaskThread):
         """Build the BatchResult, keep it for export, then show it (or log it when headless)."""
         self.result = BatchResult(
             self.folder, tuple(self.rows), tuple(self.skipped), self.signature_status, self.cancelled_early,
-            self.failure, int(time.time()), adapter.__version__,
+            self.failure, int(time.time()), adapter.__version__, self.not_examined, self.not_pe,
         )
         self.rows = list(self.result.ranked)
         _BatchHistory.latest = self.result
@@ -632,7 +650,8 @@ class BatchTask(BackgroundTaskThread):
 
     def render(self) -> Tuple[str, str]:
         """The summary as Markdown (with the export hint) and as plain text."""
-        result = self.result or BatchResult(self.folder, tuple(self.rows), tuple(self.skipped), self.signature_status)
+        result = self.result or BatchResult(self.folder, tuple(self.rows), tuple(self.skipped), self.signature_status,
+                                            not_examined=self.not_examined, not_pe=self.not_pe)
         return batch_to_markdown(result) + "\n" + EXPORT_HINT + "\n", batch_to_text(result)
 
 

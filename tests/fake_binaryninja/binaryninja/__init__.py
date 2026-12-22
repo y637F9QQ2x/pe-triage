@@ -795,6 +795,9 @@ class BinaryView:
     def get_tags_at(self, addr: int, auto: Optional[bool] = None) -> List[Tag]:
         return list(self.tags.get(addr, []))
 
+    def get_tags(self, auto: Optional[bool] = None) -> List[Tuple[int, Tag]]:
+        return [(address, tag) for address, tags in sorted(self.tags.items()) for tag in tags]
+
     def remove_user_data_tags_of_type(self, addr: int, tag_type: str) -> None:
         kept = [tag for tag in self.tags.get(addr, []) if tag.type.name != tag_type]
         if kept:
@@ -804,6 +807,10 @@ class BinaryView:
 
     def get_comment_at(self, addr: int) -> str:
         return self.comments.get(addr, "")
+
+    @property
+    def address_comments(self) -> Dict[int, str]:
+        return dict(self.comments)
 
     def set_comment_at(self, addr: int, comment: str) -> None:
         if comment:

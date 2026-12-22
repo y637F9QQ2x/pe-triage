@@ -94,6 +94,9 @@ MAX_MARKER_SCAN = 256 * 1024 * 1024
 #: Bytes one C-level search covers at most: longer buffers are searched in windows (overlapping by the
 #: longest possible match), so no single call holds the GIL for long; results equal one whole-buffer search.
 SCAN_WINDOW = 1 << 20
+#: Bytes that the user ``content`` signatures of one triage search in total (about a minute of searching);
+#: the signatures left when it is used up are not checked, and their number is reported.
+CONTENT_SEARCH_BUDGET = 64 * 1024 * 1024 * 1024
 #: Bytes of the .NET #Strings and #US heaps searched for protector names.
 MAX_HEAP_SCAN = 16 * 1024 * 1024
 _HEX = frozenset(b"0123456789abcdef")
@@ -110,6 +113,16 @@ _GCC_RUNTIMES = frozenset({
 })
 _LLVM_RUNTIMES = frozenset({"libc++.dll", "libunwind.dll"})
 _BORLAND_MEMORY_MANAGER = "borlndmm.dll"
+#: Run-time DLLs of further toolchains: (detection name, confidence, what the DLL is).
+_TOOLCHAIN_RUNTIMES: Mapping[str, Tuple[str, float, str]] = MappingProxyType({
+    "swiftcore.dll": ("Swift", 0.8, "Swift runtime"),
+    "libmmd.dll": ("Intel C++/Fortran", 0.6, "Intel math library"),
+    "svml_dispmd.dll": ("Intel C++/Fortran", 0.6, "Intel short vector math library"),
+    "libifcoremd.dll": ("Intel Fortran", 0.8, "Intel Fortran runtime"),
+})
+_GFORTRAN = re.compile(r"^libgfortran-\d{1,2}\.dll$")
+#: The ReadyToRun header signature "RTR" (dotnet/runtime, docs/design/coreclr/botr/readytorun-format.md).
+_READYTORUN_SIGNATURE = 0x00525452
 _RUST_STD = re.compile(r"^std-[0-9a-f]{8,16}\.dll$")
 _MSVC_RUNTIME_LOOKUP: Mapping[str, str] = MappingProxyType({
     "msvcr70": "Visual Studio .NET 2002", "msvcp70": "Visual Studio .NET 2002",
@@ -121,6 +134,11 @@ _MSVC_RUNTIME_LOOKUP: Mapping[str, str] = MappingProxyType({
     "msvcr120": "Visual Studio 2013", "msvcp120": "Visual Studio 2013",
     "vcruntime140": "Visual Studio 2015 or later", "vcruntime140_1": "Visual Studio 2019 or later",
     "msvcp140": "Visual Studio 2015 or later",
+})
+#: Added to the evidence of a version information marker whose key says less than its detection name.
+_VERSION_INFO_NOTES: Mapping[str, str] = MappingProxyType({
+    "Squirrel installer": " (marks a Squirrel-aware application, which can be the installed app as well as its "
+                          "installer)",
 })
 _OVERLAY_DETECTIONS: Mapping[str, Tuple[str, str, float]] = MappingProxyType({
     "nsis": ("NSIS", CATEGORY_INSTALLER, 0.9),
@@ -242,10 +260,22 @@ def _check_imports(pe: PEInfo, found: _Collector) -> None:
             found.add("Clang/LLVM", CATEGORY_COMPILER, 0.7, f"imports {dll.name} (LLVM runtime)")
         elif _RUST_STD.match(lower):
             found.add("Rust", CATEGORY_COMPILER, 0.8, f"imports {dll.name} (Rust standard library)")
+        elif lower in _TOOLCHAIN_RUNTIMES:
+            name, confidence, what = _TOOLCHAIN_RUNTIMES[lower]
+            found.add(name, CATEGORY_COMPILER, confidence, f"imports {dll.name} ({what})")
+        elif _GFORTRAN.match(lower):
+            found.add("GNU Fortran", CATEGORY_COMPILER, 0.8, f"imports {dll.name} (GNU Fortran runtime)")
         elif _library(lower) in _MSVC_RUNTIME_LOOKUP:
             found.add(MSVC, CATEGORY_COMPILER, 0.6, f"imports {dll.name} ({_MSVC_RUNTIME_LOOKUP[_library(lower)]} runtime)")
         if any("sysinit@@" in name.lower() for name in names):
             found.add(DELPHI, CATEGORY_COMPILER, 0.8, f"imports SysInit symbols from {dll.name}")
+
+
+def _check_exports(pe: PEInfo, found: _Collector) -> None:
+    exports = pe.exports
+    if exports is not None and any(item.name == "DotNetRuntimeDebugHeader" for item in exports.functions):
+        found.add(".NET Native AOT", CATEGORY_COMPILER, 0.9,
+                  "exports DotNetRuntimeDebugHeader (the debugger header of the Native AOT runtime)")
 
 
 def _check_linker(pe: PEInfo, rich: Optional[RichHeader], rich_known: bool, found: _Collector) -> None:
@@ -439,6 +469,12 @@ def _check_markers(pe: PEInfo, scan: bytes, overlay: OverlayInfo, found: _Collec
         found.add(name, category, confidence, text)
     elif overlay.pyinstaller is not None:
         found.add("PyInstaller", CATEGORY_BUNDLER, 0.9, "PyInstaller archive cookie at the end of the file")
+    cookie = overlay.pyinstaller
+    if cookie is not None and cookie.python_version:
+        library = f" ({cookie.python_library})" if cookie.python_library else ""
+        found.add("PyInstaller", CATEGORY_BUNDLER, 0.9,
+                  f"archive cookie: Python {cookie.python_version}{library}, archive of {cookie.archive_length:,} "
+                  f"bytes, table of contents of {cookie.toc_length:,} bytes")
 
 
 # ---------------------------------------------------------------------------
@@ -470,6 +506,13 @@ def _check_dotnet(pe: PEInfo, data: Optional[bytes], scan: Optional[bytes], foun
     if scan is None:
         scan = _scan(data)
     view = ByteReader(data).view
+    native_rva = clr.managed_native_header[0]
+    native = pe.rva_to_offset(native_rva) if native_rva else None
+    if native is not None and native + 8 <= len(view) and struct.unpack_from("<I", view, native)[0] == _READYTORUN_SIGNATURE:
+        major, minor = struct.unpack_from("<HH", view, native + 4)
+        found.add(".NET ReadyToRun", CATEGORY_COMPILER, 0.9,
+                  f"the CLR header's ManagedNativeHeader points at a ReadyToRun header (format {major}.{minor}): "
+                  "the assembly carries precompiled native code")
     strings = _heap(pe, view, "#Strings")
     users = _heap(pe, view, "#US")
     for marker in DOTNET_MARKERS:
@@ -500,6 +543,9 @@ def _check_resources(pe: PEInfo, data: Optional[bytes], found: _Collector) -> No
             found.add("py2exe", CATEGORY_BUNDLER, 0.9, "resource type PYTHONSCRIPT")
         if name == ">AUTOHOTKEY SCRIPT<":
             found.add("AutoHotkey", CATEGORY_BUNDLER, 0.95, "resource named >AUTOHOTKEY SCRIPT<")
+        if name == "NODE_SEA_BLOB":
+            found.add("Node.js single executable", CATEGORY_BUNDLER, 0.9,
+                      "resource named NODE_SEA_BLOB (the injected single executable application blob)")
         if view is not None and entry.offset is not None and kind == "PYTHONSCRIPT" \
                 and bytes(view[entry.offset:entry.offset + 4]) == b"\x12\x34\x56\x78":
             found.add("py2exe", CATEGORY_BUNDLER, 0.6, "PYTHONSCRIPT resource starts with py2exe's magic 0x12345678")
@@ -514,12 +560,19 @@ def _check_resources(pe: PEInfo, data: Optional[bytes], found: _Collector) -> No
         wanted = needle.lower()
         for key, value in info.strings:
             if wanted in value.lower() or wanted == key.lower():
-                found.add(name, category, confidence, f"version information {key} = {value[:80]!r}")
+                found.add(name, category, confidence,
+                          f"version information {key} = {value[:80]!r}{_VERSION_INFO_NOTES.get(name, '')}")
                 break
 
 
 def _check_user(pe: PEInfo, data: Optional[bytes], scan: Optional[bytes], chain: Optional[EntryChain],
-                database: UserDatabase, found: _Collector, poll: Optional[Poll] = None) -> None:
+                database: UserDatabase, found: _Collector, poll: Optional[Poll] = None) -> int:
+    """Match the user signatures; returns how many ``content`` signatures the search budget left unchecked.
+
+    Every distinct ``content`` string is searched once (signatures that share
+    it share the result), and the bytes searched in total are capped by
+    :data:`CONTENT_SEARCH_BUDGET`.
+    """
     codes = chain.code if chain is not None and chain.code else (pe.entry_bytes,)
     if data is not None and scan is None:
         scan = _scan(data)
@@ -530,6 +583,9 @@ def _check_user(pe: PEInfo, data: Optional[bytes], scan: Optional[bytes], chain:
         region = data[start:min(end, start + MAX_SECTION_SCAN)]
     names = {item.short_name.lower() for item in pe.sections}
     source = database.source or "the user signature file"
+    searched = 0
+    unchecked = 0
+    contains: Dict[bytes, bool] = {}
     for number, signature in enumerate(database.signatures):
         if poll is not None and number and number % USER_POLL_EVERY == 0:
             poll()
@@ -542,18 +598,28 @@ def _check_user(pe: PEInfo, data: Optional[bytes], scan: Optional[bytes], chain:
                 evidence = f"section {section.name} contains"  # type: ignore[union-attr]
         if not evidence and signature.section and signature.section.lower() in names:
             evidence = f"section named {signature.section} matches"
-        if not evidence and signature.content and scan is not None and _find(scan, signature.content, poll=poll) >= 0:
-            evidence = "file contains"
+        if not evidence and signature.content and scan is not None:
+            hit = contains.get(signature.content)
+            if hit is None and searched >= CONTENT_SEARCH_BUDGET:
+                unchecked += 1
+            elif hit is None:
+                position = _find(scan, signature.content, poll=poll)
+                searched += len(scan) if position < 0 else position + len(signature.content)
+                hit = contains[signature.content] = position >= 0
+            if hit:
+                evidence = "file contains"
         if evidence:
             found.add(signature.name, signature.category, signature.confidence,
                       f"{evidence} a user signature from {source}")
+    return unchecked
 
 
 def detect_packer_compiler(pe: PEInfo, data: Optional[Buffer] = None, *,
                            user_signatures: Optional[UserDatabase] = None,
                            chain: Optional[EntryChain] = None,
                            overlay: Optional[OverlayInfo] = None,
-                           poll: Optional[Poll] = None) -> List[Detection]:
+                           poll: Optional[Poll] = None,
+                           unchecked: Optional[List[int]] = None) -> List[Detection]:
     """Detections for ``pe``, strongest first.
 
     Without ``data`` only header-level evidence is used (section names,
@@ -563,7 +629,9 @@ def detect_packer_compiler(pe: PEInfo, data: Optional[Buffer] = None, *,
     markers are checked as well.  ``chain`` and ``overlay`` may be passed
     when the caller already has them.  Content is searched in windows of
     :data:`SCAN_WINDOW` bytes; ``poll`` is called between windows (an
-    exception it raises, for example to cancel, propagates).
+    exception it raises, for example to cancel, propagates).  When
+    ``unchecked`` is given, the number of user ``content`` signatures that
+    :data:`CONTENT_SEARCH_BUDGET` left unchecked is appended to it.
     """
     found = _Collector()
     content: Optional[bytes] = None
@@ -575,6 +643,7 @@ def detect_packer_compiler(pe: PEInfo, data: Optional[Buffer] = None, *,
             chain = follow_entry(pe, content)
     _check_sections(pe, found)
     _check_imports(pe, found)
+    _check_exports(pe, found)
     _check_dotnet(pe, content, scan, found, poll)
     _check_resources(pe, content, found)
     rich: Optional[RichHeader] = None
@@ -587,6 +656,8 @@ def detect_packer_compiler(pe: PEInfo, data: Optional[Buffer] = None, *,
             overlay = classify_overlay(content, pe.overlay_offset) if pe.overlay_offset is not None else OverlayInfo()
         _check_markers(pe, scan if scan is not None else _scan(content), overlay, found, poll)
     if user_signatures is not None:
-        _check_user(pe, content, scan, chain, user_signatures, found, poll)
+        skipped = _check_user(pe, content, scan, chain, user_signatures, found, poll)
+        if unchecked is not None:
+            unchecked.append(skipped)
     _check_linker(pe, rich, content is not None, found)
     return found.result()

@@ -22,6 +22,8 @@ from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 from .anomalies import SCORE_FORMULA
 from .report import TriageReport
 from .signatures import (
+    CONTENT_SEARCH_BUDGET,
+    MAX_MARKER_SCAN,
     CATEGORY_BUNDLER,
     CATEGORY_COMPILER,
     CATEGORY_INSTALLER,
@@ -41,6 +43,8 @@ __all__ = [
     "render_markdown",
     "render_text",
     "summary_line",
+    "limit_notes",
+    "imphash_note",
 ]
 
 _MARKDOWN_PUNCTUATION = frozenset("\\`*_{}[]()#+-.!|~:\"'$%,/;=?@^")
@@ -211,7 +215,7 @@ def _overview(report: TriageReport, escape: Callable[[str], str], where: _Addres
         ["Linker version", escape(report.linker_version)],  # a stored report can hold any short string
         ["Checksum", checksum],
         ["Imports", imports],
-        ["Imphash", report.imphash or "(no imports)"],
+        ["Imphash", (report.imphash or "(no imports)") + (f" ({imphash_note(report)})" if imphash_note(report) else "")],
     ]
     if report.export_name or report.export_count:
         exports = f"{_at_least(report.exports_truncated)}{report.export_count} function(s)"
@@ -238,6 +242,25 @@ def _overview(report: TriageReport, escape: Callable[[str], str], where: _Addres
         ["Anomaly score", f"{report.score} / 100"],
     ]
     return rows
+
+
+def limit_notes(report: TriageReport) -> List[str]:
+    """Sentences for the report header about searches a limit cut short (empty when none was)."""
+    notes = []
+    if report.ok and report.file_size > MAX_MARKER_SCAN:
+        notes.append(f"Content markers and user content signatures were searched in the first "
+                     f"{MAX_MARKER_SCAN // (1024 * 1024)} MiB of the {report.file_size:,}-byte file only.")
+    if report.user_content_unchecked:
+        notes.append(f"{report.user_content_unchecked} user content signature(s) were not checked: the content "
+                     f"search budget ({CONTENT_SEARCH_BUDGET // (1024 ** 3)} GiB searched) was used up.")
+    return notes
+
+
+def imphash_note(report: TriageReport) -> str:
+    """Why the imphash is incomplete ("" when it is not): it covers only the imports the parser read."""
+    if report.imphash and report.imports_truncated:
+        return "incomplete: computed from the imports read before the parser limits; tools that read more differ"
+    return ""
 
 
 def _at_least(truncated: bool) -> str:
@@ -311,6 +334,8 @@ def render_markdown(report: TriageReport, view: Optional[ViewContext] = None) ->
     where = _Addresses(report, view, True)
     lines: List[str] = [f"# PE Triage: {md_escape(report.file_name or 'unnamed file')}", "",
                         _context_line(report, md_escape), ""]
+    for note in limit_notes(report):
+        lines += [md_escape(note), ""]
     lines += _table(["Property", "Value"], _overview(report, md_escape, where))
     if not report.ok:
         return "\n".join(lines) + "\n"
@@ -389,6 +414,7 @@ def render_text(report: TriageReport, view: Optional[ViewContext] = None) -> str
     where = _Addresses(report, view, False)
     lines: List[str] = [f"PE Triage: {plain_escape(report.file_name or 'unnamed file')}",
                         f"  {_context_line(report, plain_escape)}"]
+    lines += [f"  {plain_escape(note)}" for note in limit_notes(report)]
     for key, value in _overview(report, plain_escape, where):
         lines.append(f"  {key}: {value}")
     if not report.ok:

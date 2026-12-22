@@ -64,6 +64,10 @@ class BatchResult:
     failure: str = ""
     triaged_at: int = 0
     tool_version: str = ""
+    #: Files after the first skipped one beyond the file limit (counted, not examined; a lower bound).
+    not_examined: int = 0
+    #: Files that do not start with MZ and were ignored as not PE files.
+    not_pe: int = 0
 
     @property
     def ranked(self) -> Tuple[Tuple[str, TriageReport], ...]:
@@ -77,6 +81,10 @@ class BatchResult:
             text += " The run was cancelled; the table lists the files triaged until then."
         if self.failure:
             text += f" The run stopped early ({escape(self.failure)}); the table lists the files triaged until then."
+        if self.not_examined:
+            text += f" At least {self.not_examined} further file(s) were not examined (beyond the file limit)."
+        if self.not_pe:
+            text += f" {self.not_pe} file(s) without an MZ header were ignored (not PE files)."
         return text
 
 
@@ -153,6 +161,8 @@ def batch_to_csv(result: BatchResult) -> str:
             relative, status, detections, anomalies)] + [report.file_size, report.md5, report.sha1, report.sha256,
                                                          report.imphash])
     for relative, reason in result.skipped:
+        if result.not_examined and reason.startswith("not examined:"):
+            reason += f"; at least {result.not_examined} further file(s) were not examined"
         writer.writerow(["", _cell(relative), _cell(f"skipped: {reason}"), "", "", "", "", "", "", ""])
     return stream.getvalue()
 
@@ -185,6 +195,8 @@ def batch_to_dict(result: BatchResult) -> Dict[str, Any]:
         "failure": result.failure,
         "files": files,
         "skipped": [{"path": relative, "reason": reason} for relative, reason in result.skipped],
+        "not_examined": result.not_examined,
+        "not_pe": result.not_pe,
     }
 
 

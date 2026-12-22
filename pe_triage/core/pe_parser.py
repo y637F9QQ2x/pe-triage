@@ -526,6 +526,8 @@ class PEInfo:
     #: True when a cap stopped the import (delay-import) parser early: the counts are then lower bounds.
     imports_truncated: bool = False
     delay_imports_truncated: bool = False
+    #: The entries of ``warnings`` that say a parser cap was reached (a plugin limit, not damage to the file).
+    limits: Tuple[str, ...] = ()
     _rva_map: Any = field(init=False, repr=False, compare=False, default=None)
 
     def __post_init__(self) -> None:
@@ -682,12 +684,20 @@ class _Warnings:
     def __init__(self) -> None:
         self.items: List[str] = []
         self.dropped = 0
+        #: The warnings that say a parser cap was reached (plugin limits, not damage).
+        self.limits: List[str] = []
 
     def add(self, message: str) -> None:
         if len(self.items) < MAX_WARNINGS:
             self.items.append(message)
         else:
             self.dropped += 1
+
+    def limit(self, message: str) -> None:
+        """Add ``message``, a notice that a parser cap was reached, and remember it as one."""
+        self.add(message)
+        if message in self.items and message not in self.limits:
+            self.limits.append(message)
 
     def result(self) -> Tuple[str, ...]:
         if self.dropped:
@@ -776,6 +786,11 @@ def _parse_directories(reader: ByteReader, offset: int, header: OptionalHeader, 
     return tuple(directories)
 
 
+def _imports_cap_notice() -> str:
+    """The warning given when :data:`MAX_IMPORTED_FUNCTIONS` cuts the import list short."""
+    return f"more than {MAX_IMPORTED_FUNCTIONS} imported functions; the rest are ignored"
+
+
 class _ImportParser:
     def __init__(self, reader: ByteReader, rva_map: _RvaMap, is64: bool, warnings: _Warnings) -> None:
         self.reader = reader
@@ -802,11 +817,15 @@ class _ImportParser:
         functions: List[ImportedFunction] = []
         index = 0
         while True:
-            if self.total + len(functions) >= MAX_IMPORTED_FUNCTIONS:
-                self.truncated = True
-                return functions, f"more than {MAX_IMPORTED_FUNCTIONS} imported functions; the rest are ignored"
             position = rva + index * size
             offset = self.rva_map.offset(position)
+            if self.total + len(functions) >= MAX_IMPORTED_FUNCTIONS:
+                # a table that ends exactly at the cap is complete: only a further entry is cut off
+                if offset is not None and self.reader.contains(offset, size) \
+                        and not (self.reader.u64(offset) if self.is64 else self.reader.u32(offset)):
+                    return functions, None
+                self.truncated = True
+                return functions, _imports_cap_notice()
             if offset is None or not self.reader.contains(offset, size):
                 return functions, f"thunk at RVA {position:#x} is not backed by file data"
             value = self.reader.u64(offset) if self.is64 else self.reader.u32(offset)
@@ -829,6 +848,15 @@ class _ImportParser:
                     self.warnings.add(f"import name at RVA {value + 2:#x} is not terminated within {MAX_NAME_LENGTH} bytes")
                 functions.append(ImportedFunction(text.decode("latin-1"), None, hint))
             index += 1
+
+    def _more_descriptors(self, rva: int, size: int) -> None:
+        """At the function cap after a whole DLL: mark the imports truncated when another descriptor follows."""
+        if self.truncated:
+            return  # the cap notice was given while the DLL was read
+        offset = self.rva_map.offset(rva)
+        if offset is not None and self.reader.contains(offset, size) and any(self.reader.read_upto(offset, size)):
+            self.truncated = True
+            self.warnings.limit(_imports_cap_notice())
 
     def parse(self, directory: DataDirectory) -> Tuple[ImportedDll, ...]:
         if not directory.rva:
@@ -859,7 +887,8 @@ class _ImportParser:
                 if not functions and problem is None:
                     problem = "no imported functions"
             if problem is not None:
-                self.warnings.add(f"import descriptor {index} ({name if name is not None else '?'}): {problem}")
+                (self.warnings.limit if problem == _imports_cap_notice() else self.warnings.add)(
+                    f"import descriptor {index} ({name if name is not None else '?'}): {problem}")
             if not functions or name is None:
                 failures += 1
                 if failures > MAX_IMPORT_FAILURES:
@@ -869,10 +898,11 @@ class _ImportParser:
             dlls.append(ImportedDll(name, tuple(functions)))
             self.total += len(functions)
             if self.total >= MAX_IMPORTED_FUNCTIONS:
+                self._more_descriptors(rva + _IMPORT_DESCRIPTOR.size, _IMPORT_DESCRIPTOR.size)
                 break
         else:
             self.truncated = True
-            self.warnings.add(f"only the first {MAX_IMPORT_DESCRIPTORS} import descriptors are read")
+            self.warnings.limit(f"only the first {MAX_IMPORT_DESCRIPTORS} import descriptors are read")
         return tuple(dlls)
 
     def parse_delay(self, directory: DataDirectory, image_base: int) -> Tuple[ImportedDll, ...]:
@@ -904,7 +934,8 @@ class _ImportParser:
                 if not functions and problem is None:
                     problem = "no imported functions"
             if problem is not None:
-                self.warnings.add(f"delay-import descriptor {index} ({name if name is not None else '?'}): {problem}")
+                (self.warnings.limit if problem == _imports_cap_notice() else self.warnings.add)(
+                    f"delay-import descriptor {index} ({name if name is not None else '?'}): {problem}")
             if not functions or name is None:
                 failures += 1
                 if failures > MAX_IMPORT_FAILURES:
@@ -914,10 +945,11 @@ class _ImportParser:
             dlls.append(ImportedDll(name, tuple(functions)))
             self.total += len(functions)
             if self.total >= MAX_IMPORTED_FUNCTIONS:
+                self._more_descriptors(rva + _DELAY_DESCRIPTOR.size, _DELAY_DESCRIPTOR.size)
                 break
         else:
             self.truncated = True
-            self.warnings.add(f"only the first {MAX_IMPORT_DESCRIPTORS} delay-import descriptors are read")
+            self.warnings.limit(f"only the first {MAX_IMPORT_DESCRIPTORS} delay-import descriptors are read")
         return tuple(dlls)
 
 
@@ -1085,4 +1117,5 @@ def parse_pe(data: Buffer) -> PEInfo:
         warnings=warnings.result(),
         imports_truncated=import_parser.truncated,
         delay_imports_truncated=delay_parser.truncated,
+        limits=tuple(warnings.limits),
     )

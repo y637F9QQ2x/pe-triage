@@ -128,7 +128,12 @@ CONTENT_MARKERS: Tuple[Marker, ...] = (
     Marker(b"Inno Setup Setup Data (", "Inno Setup", I, 0.9, "Inno Setup setup data header"),
     Marker(b"rDlPtS", "Inno Setup", I, 0.85, "Inno Setup loader offset table (rDlPtS)"),
     Marker(b";!@Install@!UTF-8!", "7-Zip SFX", I, 0.9, "7-Zip SFX configuration block"),
-    Marker(b"NODE_SEA_BLOB", "Node.js single executable", B, 0.9, "Node.js SEA blob name"),
+    # every Node.js and Electron build carries the blob name and the unflipped fuse (":0") in its own SEA code;
+    # only the fuse flipped to ":1" (or a resource named NODE_SEA_BLOB, see signatures.py) marks an injected blob
+    Marker(b"NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2:1", "Node.js single executable", B, 0.9,
+           "Node.js SEA fuse flipped (a blob was injected)"),
+    Marker(b"NODE_SEA_BLOB", "Node.js single executable", B, 0.2,
+           "Node.js SEA blob name (also present in every Node.js build without a blob)"),
     Marker(b"pkg/prelude/bootstrap.js", "pkg (Node.js)", B, 0.9, "vercel/pkg bootstrap path"),
     Marker(b"<nexe~~sentinel>", "nexe (Node.js)", B, 0.9, "nexe sentinel"),
     Marker(b"electron.asar", "Electron", B, 0.6, "Electron archive name electron.asar"),
@@ -144,7 +149,8 @@ DOTNET_MARKERS: Tuple[Marker, ...] = (
 
 # substrings of version information values (case-insensitive) or names of version information keys
 VERSION_INFO_MARKERS: Tuple[Tuple[str, str, str, float], ...] = (
-    ("SquirrelAwareVersion", "Squirrel installer", I, 0.9),
+    # the key marks a Squirrel-aware application (any app updated through Squirrel), not only its installer
+    ("SquirrelAwareVersion", "Squirrel installer", I, 0.3),
 )
 
 del B, I

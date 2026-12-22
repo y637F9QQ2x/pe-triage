@@ -61,6 +61,31 @@ def _word_sum(data: memoryview, code: str = _WORD_CODE, poll: Optional[Callable[
     return total
 
 
+def _folded_sum(data: memoryview, poll: Optional[Callable[[], None]] = None) -> int:
+    """``_fold(_word_sum(data))``, computed with one big-integer remainder per chunk.
+
+    A chunk read as one little-endian integer is congruent to the sum of its
+    16-bit words modulo 0xFFFF (2**16 is congruent to 1), and every chunk
+    starts at an even offset, so the residues of the chunks add up to the
+    residue of the whole word sum (an odd final byte is the low byte of a
+    zero-padded word, as in :func:`_word_sum`).  The folded sum is 0 only for
+    an all-zero buffer and otherwise lies in 1..0xFFFF, so a residue of 0
+    stands for 0xFFFF.
+    """
+    residue = 0
+    nonzero = False
+    for number, start in enumerate(range(0, len(data), _CHUNK)):
+        if poll is not None and number and number % _POLL_EVERY == 0:
+            poll()
+        value = int.from_bytes(data[start:start + _CHUNK], "little")
+        if value:
+            nonzero = True
+            residue = (residue + value % 0xFFFF) % 0xFFFF
+    if not nonzero:
+        return 0
+    return residue or 0xFFFF
+
+
 def compute_pe_checksum(data: Buffer, field_offset: int, poll: Optional[Callable[[], None]] = None) -> int:
     """Checksum of ``data`` with the stored CheckSum field at file offset ``field_offset``.
 
@@ -71,7 +96,7 @@ def compute_pe_checksum(data: Buffer, field_offset: int, poll: Optional[Callable
     size = len(view)
     if field_offset < 0 or field_offset + 4 > size:
         raise ParseError(f"CheckSum field at offset {field_offset:#x} is outside the {size:#x}-byte file")
-    partial = _fold(_word_sum(view, poll=poll))
+    partial = _folded_sum(view, poll)
     stored = int.from_bytes(view[field_offset:field_offset + 4], "little")
     for half in (stored & 0xFFFF, stored >> 16):
         # 16-bit arithmetic, as CheckSumMappedFile produces it: subtract with borrow

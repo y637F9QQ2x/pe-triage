@@ -116,6 +116,8 @@ SIGNATURES = [
     ("binaryview.py", "BinaryView", "get_tag_type", ["name"]),
     ("binaryview.py", "BinaryView", "add_tag", ["addr", "tag_type_name", "data", "user"]),
     ("binaryview.py", "BinaryView", "get_tags_at", ["addr", "auto"]),
+    ("binaryview.py", "BinaryView", "get_tags", ["auto"]),
+    ("binaryview.py", "BinaryView", "address_comments", []),
     ("binaryview.py", "BinaryView", "remove_user_data_tags_of_type", ["addr", "tag_type"]),
     ("binaryview.py", "BinaryView", "sections", []),
     ("binaryview.py", "BinaryView", "platform", []),
