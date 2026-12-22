@@ -170,6 +170,11 @@ def report_to_dict(report: TriageReport) -> Dict[str, Any]:
         "reproducible_build": report.reproducible_build,
         "overlay_unexplained": report.overlay_unexplained,
         "overlay_explained": list(report.overlay_explained),
+        "imports_truncated": report.imports_truncated,
+        "delay_imports_truncated": report.delay_imports_truncated,
+        "exports_truncated": report.exports_truncated,
+        "resources_truncated": report.resources_truncated,
+        "version_info_truncated": report.version_info_truncated,
     }
 
 
@@ -474,6 +479,13 @@ def report_from_dict(value: Any) -> TriageReport:
                                   lambda: _optional_int(obj, "overlay_unexplained", where)),
         overlay_explained=later("overlay_explained", (),
                                 lambda: _items(obj, "overlay_explained", where, _plain_str, 16)),
+        imports_truncated=later("imports_truncated", False, lambda: _bool(obj, "imports_truncated", where)),
+        delay_imports_truncated=later("delay_imports_truncated", False,
+                                      lambda: _bool(obj, "delay_imports_truncated", where)),
+        exports_truncated=later("exports_truncated", False, lambda: _bool(obj, "exports_truncated", where)),
+        resources_truncated=later("resources_truncated", False, lambda: _bool(obj, "resources_truncated", where)),
+        version_info_truncated=later("version_info_truncated", False,
+                                     lambda: _bool(obj, "version_info_truncated", where)),
     )
 
 

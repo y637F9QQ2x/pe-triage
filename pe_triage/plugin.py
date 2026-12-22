@@ -107,7 +107,7 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "Optional PEiD-style userdb.txt or PE Triage JSON signature file whose signatures are checked in addition "
         "to the built-in identifiers (no packer or protector byte signatures are built in). Leave empty to use only "
         "the built-in identifiers. A file that cannot be loaded is reported in a message box when you run Triage "
-        "file.",
+        "file or Triage folder...",
         uiSelectionAction="file",
     )),
     ("pe_triage.runOnOpen", _setting(
@@ -444,15 +444,25 @@ def cmd_export_markdown(bv: Any) -> Optional[str]:
 
 
 def cmd_clear(bv: Any) -> Optional[adapter.ClearResult]:
-    """Remove PE Triage comments, tags and the stored report (after a confirmation in the UI)."""
-    if not adapter.has_state(bv):
-        _notice("Nothing to clear: this binary has no stored PE Triage report.")
+    """Remove PE Triage comments, tags and the stored report (after a confirmation in the UI).
+
+    Not while a triage run for the same binary is going on: it would annotate and store state at the same time.
+    """
+    key = _view_key(bv)
+    if not _claim(key):
+        _notice("PE Triage is already running for this binary.")
         return None
-    if not _confirm("Remove the PE Triage comment lines, tags and the stored report from this binary?\n\n"
-                    "Functions and names created for TLS callbacks are kept. Comments and tags can be restored "
-                    "with Undo, the stored report only by running 'Triage file' again."):
-        return None
-    result = adapter.clear_annotations(bv)
+    try:
+        if not adapter.has_state(bv):
+            _notice("Nothing to clear: this binary has no stored PE Triage report.")
+            return None
+        if not _confirm("Remove the PE Triage comment lines, tags and the stored report from this binary?\n\n"
+                        "Functions and names created for TLS callbacks are kept. Comments and tags can be restored "
+                        "with Undo, the stored report only by running 'Triage file' again."):
+            return None
+        result = adapter.clear_annotations(bv)
+    finally:
+        _release(key)
     _notice(f"Removed PE Triage lines from {result.comments} comment(s), {result.tags} tag(s) and the stored report.")
     return result
 

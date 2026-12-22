@@ -702,6 +702,7 @@ Opt-in tests, skipped by default:
 | Variable | Effect |
 |---|---|
 | `PE_TRIAGE_REAL_BINARIES=1` | `tests/test_core_realfiles.py` cross-checks with pefile on Windows system files and the running Python interpreter (skipped without pefile or the files). |
+| `PE_TRIAGE_PERF=1` | Adds the wall-clock budget checks to the tests that run large or crafted inputs (`tests/test_core_certificate.py`, `tests/test_core_resources.py`); without it they run the same work and functional checks but compare no times. |
 | `BN_INSTALL_DIR=<folder>` | `tests/test_api_conformance.py` checks every API name, signature and enum value the plugin and the stub use against the Python API sources of that Binary Ninja installation (the usual install folders are also tried; skipped when none is found). |
 
 ## Repository layout

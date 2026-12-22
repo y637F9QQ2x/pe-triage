@@ -65,6 +65,8 @@ MAX_VERSION_VALUE = 1024
 MAX_MANIFEST = 65536
 #: Longest execution level kept (characters); the stored state accepts no more.
 MAX_LEVEL = 64
+#: Resource tree problems kept (a cap notice is always kept, the rest are counted).
+MAX_RESOURCE_PROBLEMS = 32
 
 _DIRECTORY = struct.Struct("<IIHHHH")
 _ENTRY = struct.Struct("<II")
@@ -108,6 +110,8 @@ class ResourceTree:
     entries: Tuple[ResourceEntry, ...] = ()
     timestamps: Tuple[int, ...] = ()
     problems: Tuple[str, ...] = ()
+    #: True when :data:`MAX_RESOURCES` or the directory entry budget stopped the walk (``entries`` is a lower bound).
+    truncated: bool = False
 
     def of_type(self, kind: Key) -> Tuple[ResourceEntry, ...]:
         wanted = kind.upper() if isinstance(kind, str) else kind
@@ -126,10 +130,20 @@ class _Walker:
         self.visited: Set[int] = set()
         self.budget = MAX_DIRECTORY_ENTRIES
         self.stopped = False
+        self.dropped = 0
 
     def problem(self, text: str) -> None:
-        if text not in self.problems and len(self.problems) < 32:
+        if text in self.problems:
+            return
+        if len(self.problems) < MAX_RESOURCE_PROBLEMS:
             self.problems.append(text)
+        else:
+            self.dropped += 1
+
+    def result_problems(self) -> Tuple[str, ...]:
+        if self.dropped:
+            return tuple(self.problems) + (f"{self.dropped} further resource problem(s) suppressed",)
+        return tuple(self.problems)
 
     def name(self, relative: int) -> Optional[str]:
         offset = self.offset_of(self.base + relative)
@@ -155,8 +169,9 @@ class _Walker:
             self.timestamps.append(stamp)
         for index in range(named + numbered):
             if self.budget <= 0 or len(self.entries) >= MAX_RESOURCES:
-                self.problem(f"more than {MAX_RESOURCES} resources or {MAX_DIRECTORY_ENTRIES} directory entries; "
-                             "the rest are ignored")
+                # first, and past the problem cap: earlier problems must not hide that data was dropped
+                self.problems.insert(0, f"more than {MAX_RESOURCES} resources or {MAX_DIRECTORY_ENTRIES} directory "
+                                        "entries; the rest are ignored")
                 self.stopped = True
                 return
             self.budget -= 1
@@ -202,7 +217,8 @@ def parse_resources(reader: ByteReader, offset_of: OffsetOf, rva: int, size: int
     """Walk the resource tree whose root is at ``rva``; never raises for bad input."""
     walker = _Walker(reader, offset_of, rva)
     walker.directory(0, 0, ())
-    return ResourceTree(rva, size, tuple(walker.entries), tuple(walker.timestamps), tuple(walker.problems))
+    return ResourceTree(rva, size, tuple(walker.entries), tuple(walker.timestamps), walker.result_problems(),
+                        walker.stopped)
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +232,10 @@ class VersionInfo:
     strings: Tuple[Tuple[str, str], ...] = ()
     file_version: str = ""
     product_version: str = ""
+    #: Strings not kept because of :data:`MAX_VERSION_STRINGS`.
+    dropped_strings: int = 0
+    #: True when anything was left out: strings, blocks past :data:`MAX_VERSION_BLOCKS` or cut keys and values.
+    truncated: bool = False
 
     def get(self, key: str) -> str:
         wanted = key.lower()
@@ -243,11 +263,16 @@ class _VersionParser:
         self.blocks = 0
         self.strings: List[Tuple[str, str]] = []
         self.fixed: Tuple[str, str] = ("", "")
+        self.dropped = 0
+        self.truncated = False
 
     def block(self, start: int, end: int, depth: int) -> int:
         """Decode the block at ``start``; returns the offset of the next sibling."""
         data = self.data
-        if start + 6 > end or self.blocks >= MAX_VERSION_BLOCKS or depth > 4:
+        if start + 6 > end or depth > 4:
+            return end
+        if self.blocks >= MAX_VERSION_BLOCKS:
+            self.truncated = True
             return end
         self.blocks += 1
         length, value_length, kind = struct.unpack_from("<HHH", data, start)
@@ -265,7 +290,12 @@ class _VersionParser:
             size = value_length * 2 if kind == 1 else value_length
             value, _ = _utf16z(data, position, min(block_end, position + size))
             if len(self.strings) < MAX_VERSION_STRINGS:
+                if len(key) > MAX_VERSION_VALUE or len(value) > MAX_VERSION_VALUE:
+                    self.truncated = True
                 self.strings.append((key[:MAX_VERSION_VALUE], value[:MAX_VERSION_VALUE]))
+            else:
+                self.dropped += 1
+                self.truncated = True
             return _align4(block_end)
         if depth == 0:
             position = _align4(position + value_length)
@@ -286,7 +316,7 @@ def parse_version_info(data: bytes) -> VersionInfo:
     raw = bytes(data)
     parser = _VersionParser(raw)
     parser.block(0, len(raw), 0)
-    return VersionInfo(tuple(parser.strings), parser.fixed[0], parser.fixed[1])
+    return VersionInfo(tuple(parser.strings), parser.fixed[0], parser.fixed[1], parser.dropped, parser.truncated)
 
 
 def _element_attribute(text: str, attribute: re.Pattern[str]) -> Optional[re.Match[str]]:

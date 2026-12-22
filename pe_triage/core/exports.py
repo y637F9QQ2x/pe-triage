@@ -48,6 +48,8 @@ class ExportDirectory:
     number_of_names: int = 0
     functions: Tuple[ExportedFunction, ...] = ()
     problems: Tuple[str, ...] = ()
+    #: True when more exports are declared than :data:`MAX_EXPORTS` (``functions`` is then a lower bound).
+    truncated: bool = False
 
     @property
     def forwarded(self) -> Tuple[ExportedFunction, ...]:
@@ -82,6 +84,7 @@ def parse_export_directory(reader: ByteReader, offset_of: OffsetOf, rva: int, si
     if count > MAX_EXPORTS and count <= MAX_ORDINALS:
         problems.append(f"{count} exports declared; only the first {MAX_EXPORTS} are read")
     names_by_index: Dict[int, str] = {}
+    cut_names = 0
     for index in range(min(names, MAX_EXPORTS)):
         name_slot = offset_of(names_rva + 4 * index) if names_rva else None
         ordinal_slot = offset_of(ordinals_rva + 2 * index) if ordinals_rva else None
@@ -89,12 +92,17 @@ def parse_export_directory(reader: ByteReader, offset_of: OffsetOf, rva: int, si
                 or not reader.contains(ordinal_slot, 2):
             problems.append(f"export name table entry {index} is not backed by file data")
             break
-        text, _ = _string(reader, offset_of(reader.u32(name_slot)))
+        text, terminated = _string(reader, offset_of(reader.u32(name_slot)))
         if text is None:
             problems.append(f"export name {index} is not backed by file data")
             continue
+        if not terminated:
+            cut_names += 1
         names_by_index.setdefault(reader.u16(ordinal_slot), text)
+    if cut_names:
+        problems.append(f"{cut_names} export name(s) are not terminated within {MAX_EXPORT_NAME} bytes and are cut short")
     exported: List[ExportedFunction] = []
+    cut_forwarders = 0
     for index in range(read_count):
         slot = offset_of(functions_rva + 4 * index) if functions_rva else None
         if slot is None or not reader.contains(slot, 4):
@@ -105,7 +113,13 @@ def parse_export_directory(reader: ByteReader, offset_of: OffsetOf, rva: int, si
             continue  # unused ordinal
         forwarder = None
         if rva <= target < rva + size:
-            forwarder, _ = _string(reader, offset_of(target))
+            forwarder, terminated = _string(reader, offset_of(target))
+            if forwarder is not None and not terminated:
+                cut_forwarders += 1
             forwarder = forwarder if forwarder is not None else ""
         exported.append(ExportedFunction((base + index) & 0xFFFFFFFF, target, names_by_index.get(index), forwarder))
-    return ExportDirectory(rva, size, name or "", stamp, base, count, names, tuple(exported), tuple(problems))
+    if cut_forwarders:
+        problems.append(f"{cut_forwarders} forwarder string(s) are not terminated within {MAX_EXPORT_NAME} bytes "
+                        "and are cut short")
+    return ExportDirectory(rva, size, name or "", stamp, base, count, names, tuple(exported), tuple(problems),
+                           count > MAX_EXPORTS)

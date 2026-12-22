@@ -180,6 +180,13 @@ class TriageReport:
     #: Overlay bytes no known structure explains (None: not recorded, in reports of older versions).
     overlay_unexplained: Optional[int] = None
     overlay_explained: Tuple[str, ...] = ()
+    #: True when a parser cap was reached: the matching count is then a lower bound ("at least N").
+    imports_truncated: bool = False
+    delay_imports_truncated: bool = False
+    exports_truncated: bool = False
+    resources_truncated: bool = False
+    #: True when version strings, blocks or long values were left out of ``version_info``.
+    version_info_truncated: bool = False
 
     @property
     def ok(self) -> bool:
@@ -251,15 +258,18 @@ def _key(value: object) -> str:
 
 
 def _resources(pe, view: memoryview, threshold: float, poll: Optional[Callable[[], None]] = None,
-               ) -> Tuple[Tuple[ResourceSummary, ...], Tuple[Tuple[str, str], ...], str]:
+               ) -> Tuple[Tuple[ResourceSummary, ...], Tuple[Tuple[str, str], ...], str, bool]:
     tree = pe.resources
     if tree is None:
-        return (), (), ""
+        return (), (), "", False
     version: Tuple[Tuple[str, str], ...] = ()
+    version_truncated = False
     level = ""
     for entry in tree.of_type(RT_VERSION)[:1]:
         if entry.offset is not None:
-            version = parse_version_info(bytes(view[entry.offset:entry.offset + min(entry.size, 0x10000)])).strings
+            info = parse_version_info(bytes(view[entry.offset:entry.offset + min(entry.size, 0x10000)]))
+            version = info.strings
+            version_truncated = info.truncated or entry.size > 0x10000
     for entry in tree.of_type(RT_MANIFEST)[:1]:
         if entry.offset is not None:
             level = manifest_execution_level(bytes(view[entry.offset:entry.offset + min(entry.size, 0x10000)]))[0]
@@ -280,7 +290,7 @@ def _resources(pe, view: memoryview, threshold: float, poll: Optional[Callable[[
             kind = "high entropy"
         summaries.append(ResourceSummary(entry.type_name, _key(entry.name), entry.language, entry.data_rva,
                                          entry.size, round(value, 3), kind))
-    return tuple(summaries), version, level
+    return tuple(summaries), version, level, version_truncated
 
 
 def triage(
@@ -353,7 +363,7 @@ def triage(
         tls = parse_tls_directory(content, pe)
     except ParseError:
         tls = None
-    resources, version_info, manifest_level = _resources(pe, view, float(entropy_threshold), poll)
+    resources, version_info, manifest_level, version_truncated = _resources(pe, view, float(entropy_threshold), poll)
     chain = follow_entry(pe, content)
     overlay = classify_overlay(content, pe.overlay_offset) if pe.overlay_offset is not None else OverlayInfo()
     step("matching packer and compiler signatures")
@@ -426,5 +436,10 @@ def triage(
         reproducible_build=pe.is_reproducible_build,
         overlay_unexplained=breakdown.unexplained if pe.overlay_offset is not None else None,
         overlay_explained=breakdown.explained,
+        imports_truncated=pe.imports_truncated,
+        delay_imports_truncated=pe.delay_imports_truncated,
+        exports_truncated=exports.truncated if exports is not None else False,
+        resources_truncated=pe.resources.truncated if pe.resources is not None else False,
+        version_info_truncated=version_truncated,
         **base,  # type: ignore[arg-type]
     )

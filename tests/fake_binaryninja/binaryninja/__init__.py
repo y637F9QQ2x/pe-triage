@@ -510,6 +510,8 @@ class FileMetadata:
         self.filename = filename
         self.original_filename = original_filename if original_filename is not None else filename
         self._session_id = session_id
+        #: The ProjectFile the binary was opened from (None outside a project); it has a ``name``.
+        self.project_file: Any = None
 
     @property
     def session_id(self) -> int:
@@ -591,6 +593,13 @@ class Tag:
         self.data = data
 
 
+class Platform:
+    """A named platform (the default platform of a view; None when Binary Ninja knows none)."""
+
+    def __init__(self, name: str = "windows-x86_64") -> None:
+        self.name = name
+
+
 class Function:
     def __init__(self, view: "BinaryView", start: int, auto: bool = False) -> None:
         self._view = view
@@ -647,6 +656,8 @@ class BinaryView:
         self.metadata_error: Optional[Exception] = None
         self._tag_types: Dict[str, TagType] = {}
         self.tags: Dict[int, List[Tag]] = {}
+        #: The default platform; set it to None to model a view whose Machine Binary Ninja does not support.
+        self.platform: Optional[Platform] = Platform()
 
     # -- identity ---------------------------------------------------------
 
@@ -657,6 +668,10 @@ class BinaryView:
     @property
     def view_type(self) -> str:
         return self._view_type
+
+    @property
+    def project_file(self) -> Any:
+        return self.file.project_file
 
     @property
     def parent_view(self) -> Optional["BinaryView"]:
@@ -729,6 +744,8 @@ class BinaryView:
         return func
 
     def create_user_function(self, addr: int, plat: Any = None) -> Optional[Function]:
+        if plat is None and self.platform is None:  # as the real API does
+            raise Exception("Attempting to call create_user_function with no specified platform")
         if not self.is_valid_offset(addr):
             return None
         return self._functions.setdefault(addr, Function(self, addr, auto=False))

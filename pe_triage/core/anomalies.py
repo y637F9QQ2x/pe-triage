@@ -736,8 +736,10 @@ class _Checks:
         table = parse_certificates(self.reader, offset, size)
         # a table running past the end of the file is certificate_outside_file already
         problems = [text for text in table.problems if "beyond the end of the file" not in text]
+        # the cap notice first, so that the shortened detail still says entries were ignored
+        problems.sort(key=lambda text: "the rest are ignored" not in text)
         if problems:
-            self.add("certificate_malformed", SEVERITY_MEDIUM, "; ".join(problems[:4]))
+            self.add("certificate_malformed", SEVERITY_MEDIUM, _first_four(problems))
         padded = [entry for entry in table.entries if entry.trailing > 7 or entry.trailing_nonzero]
         for entry in padded[:4]:
             self.add("certificate_padding_data", SEVERITY_MEDIUM,
@@ -910,7 +912,7 @@ class _Checks:
             self.add("resource_loop", SEVERITY_HIGH, loops[0])
         others = [text for text in tree.problems if "loop" not in text]
         if others:
-            self.add("resource_tree_malformed", SEVERITY_MEDIUM, "; ".join(others[:4]))
+            self.add("resource_tree_malformed", SEVERITY_MEDIUM, _first_four(others))
         view = self.reader.view
         ranges = []
         for entry in tree.entries:
@@ -1017,6 +1019,12 @@ class _Checks:
         if len(warnings) > MAX_WARNING_ANOMALIES:
             self.add("malformed_structure", SEVERITY_LOW,
                      f"{len(warnings) - MAX_WARNING_ANOMALIES} more structural problem(s)")
+
+
+def _first_four(problems: Sequence[str]) -> str:
+    """The first four ``problems`` joined, and how many more there are."""
+    text = "; ".join(problems[:4])
+    return text + (f" ({len(problems) - 4} more)" if len(problems) > 4 else "")
 
 
 def section_entropies_of(pe: PEInfo, data: Buffer) -> Tuple[List[float], float]:

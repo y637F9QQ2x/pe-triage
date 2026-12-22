@@ -93,7 +93,7 @@ def test_version(manifest):
     from pe_triage import __version__
 
     version = manifest["version"]
-    assert version == "1.1.4" == __version__
+    assert version == "1.1.5" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 
@@ -145,6 +145,7 @@ def test_line_endings_and_coverage_configuration():
 def test_ci_and_release_workflows():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()  # scarce macOS runners get CANCELLED under load and fail the run
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "fail-fast: false" in ci
     assert "python -m coverage run -m pytest tests/ -v" in ci and "python -m coverage report" in ci

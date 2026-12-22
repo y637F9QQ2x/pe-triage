@@ -523,6 +523,9 @@ class PEInfo:
     overlay_offset: Optional[int] = None
     symbol_table: Optional[Tuple[int, int]] = None
     warnings: Tuple[str, ...] = ()
+    #: True when a cap stopped the import (delay-import) parser early: the counts are then lower bounds.
+    imports_truncated: bool = False
+    delay_imports_truncated: bool = False
     _rva_map: Any = field(init=False, repr=False, compare=False, default=None)
 
     def __post_init__(self) -> None:
@@ -780,6 +783,8 @@ class _ImportParser:
         self.is64 = is64
         self.warnings = warnings
         self.total = 0
+        #: Set when MAX_IMPORTED_FUNCTIONS or MAX_IMPORT_DESCRIPTORS stopped the parser (counts are lower bounds).
+        self.truncated = False
 
     def name_at(self, rva: int) -> Optional[str]:
         offset = self.rva_map.offset(rva) if rva else None
@@ -798,6 +803,7 @@ class _ImportParser:
         index = 0
         while True:
             if self.total + len(functions) >= MAX_IMPORTED_FUNCTIONS:
+                self.truncated = True
                 return functions, f"more than {MAX_IMPORTED_FUNCTIONS} imported functions; the rest are ignored"
             position = rva + index * size
             offset = self.rva_map.offset(position)
@@ -865,6 +871,7 @@ class _ImportParser:
             if self.total >= MAX_IMPORTED_FUNCTIONS:
                 break
         else:
+            self.truncated = True
             self.warnings.add(f"only the first {MAX_IMPORT_DESCRIPTORS} import descriptors are read")
         return tuple(dlls)
 
@@ -909,6 +916,7 @@ class _ImportParser:
             if self.total >= MAX_IMPORTED_FUNCTIONS:
                 break
         else:
+            self.truncated = True
             self.warnings.add(f"only the first {MAX_IMPORT_DESCRIPTORS} delay-import descriptors are read")
         return tuple(dlls)
 
@@ -1035,9 +1043,8 @@ def parse_pe(data: Buffer) -> PEInfo:
 
     import_parser = _ImportParser(reader, rva_map, optional_header.is_pe32_plus, warnings)
     imports = import_parser.parse(directory.get(DIR_IMPORT, empty))
-    delay_imports = _ImportParser(reader, rva_map, optional_header.is_pe32_plus, warnings).parse_delay(
-        directory.get(DIR_DELAY_IMPORT, empty), optional_header.image_base
-    )
+    delay_parser = _ImportParser(reader, rva_map, optional_header.is_pe32_plus, warnings)
+    delay_imports = delay_parser.parse_delay(directory.get(DIR_DELAY_IMPORT, empty), optional_header.image_base)
     debug_entries, pdb_path = _parse_debug(reader, rva_map, directory.get(DIR_DEBUG, empty), warnings)
     found = present(DIR_EXPORT)
     exports = parse_export_directory(reader, rva_map.offset, found.rva, found.size) if found else None
@@ -1076,4 +1083,6 @@ def parse_pe(data: Buffer) -> PEInfo:
         overlay_offset=_overlay_offset(sections, header_end, len(reader), extents),
         symbol_table=_symbol_table(reader, file_header),
         warnings=warnings.result(),
+        imports_truncated=import_parser.truncated,
+        delay_imports_truncated=delay_parser.truncated,
     )

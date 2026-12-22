@@ -49,6 +49,9 @@ _HTML: Mapping[str, str] = MappingProxyType({"&": "&amp;", "<": "&lt;", ">": "&g
 POSSIBLE_BELOW = 0.5
 CONFIDENCE_NOTE = ("Confidence values are fixed signature weights for ranking (combined as 1 - prod(1 - c)), "
                    "not measured probabilities; values below 0.50 are hints.")
+#: Shown under the version information when strings, blocks or long values were left out.
+VERSION_TRUNCATED_NOTE = ("The version information is incomplete: strings, blocks or long values beyond the "
+                          "parser limits were left out.")
 _SUMMARY_ORDER: Tuple[Tuple[str, str], ...] = (
     (CATEGORY_PACKER, "packer"), (CATEGORY_PROTECTOR, "protector"), (CATEGORY_COMPILER, "compiler"),
     (CATEGORY_INSTALLER, "installer"), (CATEGORY_BUNDLER, "bundler"), (CATEGORY_TOOL, "tool"),
@@ -193,9 +196,11 @@ def _overview(report: TriageReport, escape: Callable[[str], str], where: _Addres
     if report.checksum_computed is not None:
         checksum += f", computed {_hex(report.checksum_computed)}"
     overlay = _overlay_text(report, escape)
-    imports = f"{report.import_functions} function(s) from {report.import_dlls} DLL(s)"
-    if report.delay_import_dlls:
-        imports += f"; {report.delay_import_functions} delay-loaded from {report.delay_import_dlls} DLL(s)"
+    imports = (f"{_at_least(report.imports_truncated)}{report.import_functions} function(s) from "
+               f"{report.import_dlls} DLL(s)")
+    if report.delay_import_dlls or report.delay_imports_truncated:
+        imports += (f"; {_at_least(report.delay_imports_truncated)}{report.delay_import_functions} delay-loaded from "
+                    f"{report.delay_import_dlls} DLL(s)")
     rows += [
         ["Format", _format_line(report)],
         ["Characteristics", ", ".join(report.file_flags) or "none"],
@@ -209,7 +214,7 @@ def _overview(report: TriageReport, escape: Callable[[str], str], where: _Addres
         ["Imphash", report.imphash or "(no imports)"],
     ]
     if report.export_name or report.export_count:
-        exports = f"{report.export_count} function(s)"
+        exports = f"{_at_least(report.exports_truncated)}{report.export_count} function(s)"
         if report.export_name:
             exports = f"{escape(report.export_name)}: " + exports
         if report.export_forwarded:
@@ -233,6 +238,11 @@ def _overview(report: TriageReport, escape: Callable[[str], str], where: _Addres
         ["Anomaly score", f"{report.score} / 100"],
     ]
     return rows
+
+
+def _at_least(truncated: bool) -> str:
+    """``"at least "`` for a count a parser cap cut short."""
+    return "at least " if truncated else ""
 
 
 def _overlay_text(report: TriageReport, escape: Callable[[str], str]) -> str:
@@ -333,11 +343,14 @@ def render_markdown(report: TriageReport, view: Optional[ViewContext] = None) ->
     if report.version_info:
         lines += ["", "## Version information", ""]
         lines += _table(["Key", "Value"], [[md_escape(key), md_escape(value)] for key, value in report.version_info])
+        if report.version_info_truncated:
+            lines += ["", VERSION_TRUNCATED_NOTE]
     if report.resources:
         lines += ["", "## Resources", ""]
         shown = len(report.resources)
-        if report.resource_count > shown:
-            lines += [f"The {shown} largest of {report.resource_count} resources.", ""]
+        if report.resource_count > shown or report.resources_truncated:
+            lines += [f"The {shown} largest of {_at_least(report.resources_truncated)}{report.resource_count} resources.",
+                      ""]
         lines += _table(
             ["Type", "Name", "Language", "Address", "Size", "Entropy", "Note"],
             [[md_escape(item.type), md_escape(item.name), str(item.language), where.rva(item.rva), f"{item.size:,}",
@@ -404,6 +417,8 @@ def render_text(report: TriageReport, view: Optional[ViewContext] = None) -> str
     for key, value in report.version_info:
         if key in _VERSION_KEYS:
             lines.append(f"Version information: {plain_escape(key)} = {plain_escape(value)}")
+    if report.version_info and report.version_info_truncated:
+        lines.append(f"Version information: {VERSION_TRUNCATED_NOTE}")
     for item in report.resources:
         if item.kind:
             lines.append(f"Resource {plain_escape(item.type)}/{plain_escape(item.name)}/{item.language}: "

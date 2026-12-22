@@ -106,9 +106,17 @@ def raw_view(bv: Any) -> Any:
 
 
 def file_name(bv: Any) -> str:
-    """Base name of the analysed file (the original binary, also for a database)."""
+    """Base name of the analysed file (the original binary, also for a database).
+
+    Inside a project ``original_filename`` is the path of the copy staged in the project
+    directory, so the project file's name comes first.
+    """
+    try:
+        project_name = getattr(getattr(bv, "project_file", None), "name", None)
+    except Exception:
+        project_name = None
     file = getattr(bv, "file", None)
-    path = getattr(file, "original_filename", "") or getattr(file, "filename", "") or ""
+    path = project_name or getattr(file, "original_filename", "") or getattr(file, "filename", "") or ""
     return os.path.basename(str(path).replace("\\", "/"))
 
 
@@ -299,10 +307,15 @@ def apply_report(bv: Any, report: TriageReport, options: AnnotateOptions = Annot
         if address is not None:
             callbacks.append((index, address))
             lines.setdefault(address, []).append(tls_callback_comment(index, total))
+    # without a platform the real create_user_function raises, which would revert the whole undo group
+    can_create = getattr(bv, "platform", None) is not None
+    if options.define_tls_functions and callbacks and not can_create:
+        log("warn", f"the view has no platform, so no functions are created for {len(callbacks)} TLS callback(s); "
+                    "their names, comments and tags are still added")
     with _undo_group(bv):
         if options.define_tls_functions:
             for index, address in callbacks:
-                if bv.get_function_at(address) is None and bv.create_user_function(address) is not None:
+                if can_create and bv.get_function_at(address) is None and bv.create_user_function(address) is not None:
                     result.functions.append(address)
                 if bv.get_symbol_at(address) is None:
                     bv.define_user_symbol(Symbol(SymbolType.FunctionSymbol, address, tls_callback_name(index)))

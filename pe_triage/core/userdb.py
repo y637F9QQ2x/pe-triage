@@ -53,6 +53,8 @@ MAX_SECTION_SCAN = 1024 * 1024
 MAX_NAME = 200
 #: Longest first-problem text kept in the status line.
 MAX_PROBLEM = 200
+#: Longest ``content`` string (UTF-8 bytes) a JSON signature may have.
+MAX_CONTENT = 256
 #: Categories a JSON signature may name ("user" is the default).
 USER_CATEGORIES: Tuple[str, ...] = ("packer", "protector", "compiler", "installer", "bundler", "tool", "user")
 DEFAULT_CONFIDENCE = 0.7
@@ -186,10 +188,13 @@ def _json_signature(item: Any, index: int, found: _Collector) -> None:
         found.skip(f"{name!r} has no entry, section or content")
         return
     try:
-        encoded = content.encode("utf-8")[:256]
+        encoded = content.encode("utf-8")
         section.encode("utf-8")
     except UnicodeEncodeError:
         found.skip(f"{name!r}: section and content must be valid Unicode text (no lone surrogates)")
+        return
+    if len(encoded) > MAX_CONTENT:
+        found.skip(f"{name!r}: content is {len(encoded)} bytes of UTF-8, more than {MAX_CONTENT}")
         return
     found.add(UserSignature(name, category, round(float(confidence), 2), pattern, ep_only, section.strip()[:8], encoded))
 
@@ -217,7 +222,12 @@ def parse_user_database(text: Union[str, bytes], source: str = "") -> UserDataba
         signatures = document.get("signatures") if isinstance(document, dict) else None
         if not isinstance(signatures, list):
             raise ParseError("a JSON signature file needs a \"signatures\" list")
-        for index, item in enumerate(signatures[:MAX_USER_SIGNATURES + 1]):
+        for index, item in enumerate(signatures):
+            if len(found.signatures) >= MAX_USER_SIGNATURES:
+                # every further entry is dropped and counted, as in the PEiD format
+                found.skip(f"more than {MAX_USER_SIGNATURES} signatures")
+                found.skipped += len(signatures) - index - 1
+                break
             _json_signature(item, index, found)
     else:
         if "signature" not in text.lower() or "[" not in text:
