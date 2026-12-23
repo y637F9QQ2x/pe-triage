@@ -520,8 +520,11 @@ class BatchTask(BackgroundTaskThread):
         """The files to examine, in sorted order; unreadable subfolders and the files beyond
         :data:`MAX_BATCH_FILES` are listed as skipped, so the summary shows that it is incomplete."""
         paths: List[str] = []
+        counting = []  # set once the file limit is reached: the rest of the walk only counts names
 
         def unreadable(error: OSError) -> None:
+            if counting:
+                return  # a folder beyond the limit would not have been examined anyway
             self.skipped.append((self._relative(error.filename or self.folder),
                                  f"folder not read: {error.strerror or error}"))
 
@@ -534,6 +537,7 @@ class BatchTask(BackgroundTaskThread):
                     self.skipped.append((self._relative(path),
                                          f"not examined: the folder holds more than {MAX_BATCH_FILES} files "
                                          "(this and later files were skipped)"))
+                    counting.append(True)
                     self._count_rest(len(files) - position - 1, walk)
                     return paths
                 paths.append(path)
@@ -606,6 +610,7 @@ class BatchTask(BackgroundTaskThread):
                 continue
             finally:
                 del data
+            adapter.log_limits(report)  # what a limit left incomplete, at warn level (the summary notes it too)
             self.rows.append((relative, report))
 
     def run(self) -> None:

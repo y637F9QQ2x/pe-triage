@@ -31,7 +31,7 @@ from .core.annotate import (
 )
 from .core.anomalies import DEFAULT_ENTROPY_THRESHOLD
 from .core.errors import ParseError
-from .core.render import ViewContext, imphash_note, limit_notes, render_markdown, render_text, summary_line
+from .core.render import ViewContext, limit_messages, render_markdown, render_text, summary_line
 from .core.report import TriageReport, triage
 from .core.serialize import TriageState, state_from_json, state_to_json
 from .core.userdb import MAX_DATABASE_BYTES, UserDatabase, parse_user_database
@@ -417,10 +417,7 @@ def load_user_signatures(path: str) -> Tuple[Optional[UserDatabase], str]:
 
 def log_limits(report: TriageReport) -> None:
     """Log at warn level every search or hash that a limit left incomplete (the report says the same)."""
-    notes = limit_notes(report)
-    if imphash_note(report):
-        notes.append(f"The imphash is {imphash_note(report)}.")
-    for note in notes:
+    for note in limit_messages(report):
         log("warn", f"{report.file_name or 'file'}: {note}")
 
 

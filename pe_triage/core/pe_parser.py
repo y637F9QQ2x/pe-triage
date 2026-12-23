@@ -694,9 +694,15 @@ class _Warnings:
             self.dropped += 1
 
     def limit(self, message: str) -> None:
-        """Add ``message``, a notice that a parser cap was reached, and remember it as one."""
-        self.add(message)
-        if message in self.items and message not in self.limits:
+        """Add ``message``, a notice that a parser cap was reached, and remember it as one.
+
+        The notice is remembered even when the warning list is full (it is then
+        not counted as a suppressed warning), so a cap is never lost or
+        reported as damage behind earlier warnings.
+        """
+        if len(self.items) < MAX_WARNINGS:
+            self.items.append(message)
+        if message not in self.limits:
             self.limits.append(message)
 
     def result(self) -> Tuple[str, ...]:

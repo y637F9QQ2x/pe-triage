@@ -88,7 +88,13 @@ in a RIFF container (Google's WebP container specification and Microsoft's
 RIFF documentation), Ogg (RFC 3533), MP3 with an ID3v2 tag (the ID3v2
 specification), WOFF and WOFF2 (the W3C recommendations) and binary MOF data
 (`FOMB`, written by Microsoft's `mofcomp -B`; the format is documented by the
-bmfdec project, github.com/pali/bmfdec, GPL-2.0; only the magic is used).
+bmfdec project, github.com/pali/bmfdec, GPL-2.0; no code from it is used: the
+magic, the compression type 1 and the compressed-size field followed by the
+data were checked against the MOFDATA resources of Windows system drivers).
+A magic alone does not name a format: each format's structure, as its own
+specification above defines it (PNG chunks, the JPEG EOI marker, GIF blocks,
+the RIFF, WOFF and WOFF2 length fields, the Ogg page CRC, the ID3v2 tag size),
+must agree with the whole resource.
 
 ## `toolsets.py`: linker release dates
 

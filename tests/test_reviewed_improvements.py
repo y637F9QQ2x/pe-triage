@@ -10,6 +10,8 @@ import struct
 import pytest
 
 import binaryninja as bn
+from media_samples import png as media_png
+from media_samples import samples as media_samples
 from noise import noise as make_noise
 from pe_builder import SCN_DATA, SCN_RWX, PEBuilder, SectionSpec, version_info_blob
 from pe_triage import bn_adapter as adapter
@@ -149,21 +151,23 @@ def test_native_images_skip_the_base_of_code_check_only():
 
 def test_media_formats_are_recognised_by_their_magic():
     for magic, second_at, second, name in MEDIA_MAGICS:
-        head = bytearray(magic + bytes(12))
-        if second_at >= 0:
-            head[second_at:second_at + len(second)] = second
-        assert media_format(bytes(head), 0, len(head)) == name
-    riff = b"RIFF\x00\x00\x00\x00XXXX"
+        sample = media_samples(bytes(12))[name]
+        sample = magic + sample[len(magic):]  # GIF87a and GIF89a share one sample
+        head = bytearray(sample[:16])
+        assert head.startswith(magic) and (second_at < 0 or head[second_at:second_at + len(second)] == second)
+        assert media_format(sample, 0, len(sample)) == name
+    riff = b"RIFF\x04\x00\x00\x00XXXX"
     assert media_format(riff, 0, len(riff)) == ""  # a RIFF container of another type is not named
-    assert media_format(b"\x89PNG\r\n\x1a\n", -1, 8) == "" and media_format(b"\x89PNG\r\n\x1a\n", 8, 8) == ""
-    assert media_format(b"..\x89PNG\r\n\x1a\n", 2, 8) == "PNG image"
-    assert media_format(b"\x89PNG\r\n\x1a\n", 0, 4) == ""  # the resource is shorter than the magic
+    png = media_png(bytes(12))
+    assert media_format(png, -1, len(png)) == "" and media_format(png, len(png), 8) == ""
+    assert media_format(b".." + png, 2, len(png)) == "PNG image"
+    assert media_format(png, 0, 4) == ""  # the resource is shorter than the magic
 
 
 def test_compressed_media_resources_are_not_payloads():
     noise = make_noise(77, 8192)
-    png = b"\x89PNG\r\n\x1a\n" + noise
-    mof = b"FOMB" + noise
+    png = media_png(noise)
+    mof = b"FOMB" + struct.pack("<III", 1, len(noise), 4 * len(noise)) + noise
     data = _clean(resources=[("IMAGE", 1, 1033, png), (10, "MOFDATA", 1033, mof), ("BLOB", 2, 0, noise)]).build().bytes()
     found = _score(data)
     payload = _found(found, "high_entropy_resource")[0]
@@ -180,7 +184,7 @@ def test_compressed_media_resources_are_not_payloads():
 
 def test_media_resources_get_no_tag():
     noise = make_noise(78, 8192)
-    data = _clean(resources=[("IMAGE", 1, 1033, b"\x89PNG\r\n\x1a\n" + noise), ("BLOB", 2, 0, noise)]).build().bytes()
+    data = _clean(resources=[("IMAGE", 1, 1033, media_png(noise)), ("BLOB", 2, 0, noise)]).build().bytes()
     info = parse_pe(data)
     raw = bn.BinaryView(data, start=0, view_type="Raw", filename="sample.exe")
     pe = bn.BinaryView(bytes(info.optional_header.size_of_image), start=info.image_base, view_type="PE",
@@ -247,7 +251,7 @@ def test_the_delay_import_cap_at_a_whole_dll(monkeypatch):
     assert info.limits == ("only the first 1 delay-import descriptors are read",)
 
 
-def test_limit_notices_are_recorded_once_and_only_when_kept(monkeypatch):
+def test_limit_notices_are_recorded_once_even_when_the_list_is_full(monkeypatch):
     warnings = parser_module._Warnings()
     warnings.limit("cap")
     warnings.limit("cap")
@@ -255,7 +259,7 @@ def test_limit_notices_are_recorded_once_and_only_when_kept(monkeypatch):
     monkeypatch.setattr(parser_module, "MAX_WARNINGS", 0)
     full = parser_module._Warnings()
     full.limit("dropped")
-    assert full.limits == [] and full.dropped == 1
+    assert full.limits == ["dropped"] and full.items == [] and full.dropped == 0
 
 
 # -- imphash-truncated, marker-scan-cap-reported ------------------------------------------------------

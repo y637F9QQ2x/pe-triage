@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 from .reader import Buffer, ByteReader
 
@@ -172,15 +172,169 @@ def resource_holds_pe(view: Buffer, offset: int, size: int) -> bool:
     return find_embedded_pe(head, 0x200) is not None
 
 
+#: Trailing bytes tolerated after the end a media format's own length field or trailer gives (alignment padding).
+MEDIA_PADDING = 7
+#: Resource sizes some resource compilers round up to (seen on AVI resources of Windows system DLLs).
+MEDIA_ALIGNMENT = 0x200
+#: Blocks and sub-blocks of a GIF walked at most; a GIF with more is not named (it stays a high-entropy resource).
+MAX_GIF_BLOCKS = 1 << 20
+#: NUL padding skipped after an ID3v2 tag before the first MPEG frame must start.
+MAX_ID3_PADDING = 0x1000
+
+
+def _ogg_crc_table() -> Tuple[int, ...]:
+    table = []
+    for index in range(256):
+        value = index << 24
+        for _ in range(8):
+            value = ((value << 1) ^ 0x04C11DB7) if value & 0x80000000 else value << 1
+        table.append(value & 0xFFFFFFFF)
+    return tuple(table)
+
+
+#: CRC-32 of an Ogg page (polynomial 0x04C11DB7, not reflected, initial value 0; RFC 3533).
+_OGG_CRC = _ogg_crc_table()
+
+
+def _tail(span: memoryview) -> bytes:
+    """The last bytes of ``span`` without trailing NUL padding (at most :data:`MEDIA_PADDING` NULs removed)."""
+    tail = bytes(span[-(16 + MEDIA_PADDING):])
+    stripped = tail.rstrip(b"\x00")
+    return stripped if len(tail) - len(stripped) <= MEDIA_PADDING else tail
+
+
+def _length_matches(declared: int, size: int) -> bool:
+    """The format's own total length agrees with the resource's size: up to :data:`MEDIA_PADDING` extra
+    bytes, or the size rounded up to a multiple of :data:`MEDIA_ALIGNMENT` (older resource compilers)."""
+    return 0 <= size - declared <= MEDIA_PADDING or (declared < size and size == -(-declared // MEDIA_ALIGNMENT)
+                                                     * MEDIA_ALIGNMENT)
+
+
+def _png_ok(span: memoryview) -> bool:
+    # the IHDR chunk (length 13) right after the signature, and the IEND chunk with its fixed CRC at the end
+    return len(span) >= 8 + 25 + 12 and bytes(span[8:16]) == b"\x00\x00\x00\x0dIHDR" \
+        and _tail(span).endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")
+
+
+def _jpeg_ok(span: memoryview) -> bool:
+    return len(span) >= 4 and _tail(span).endswith(b"\xff\xd9")  # the EOI marker ends the image
+
+
+def _gif_ok(span: memoryview) -> bool:
+    """Walk the GIF blocks (extensions, images and their sub-blocks) to the trailer, which must be reached."""
+    size = len(span)
+    if size < 13:
+        return False
+    position = 13
+    if span[10] & 0x80:
+        position += 3 * (2 << (span[10] & 7))  # the global color table
+    images = 0
+    in_block = False  # inside the data sub-blocks of an extension or image
+    for _ in range(MAX_GIF_BLOCKS):
+        if position >= size:
+            return False
+        if in_block:
+            length = span[position]
+            position += 1 + length
+            in_block = length != 0  # the empty sub-block ends the block
+            continue
+        introducer = span[position]
+        if introducer == 0x3B:
+            return images > 0
+        if introducer == 0x21:
+            position += 2
+        elif introducer == 0x2C:
+            if position + 11 > size:
+                return False
+            packed = span[position + 9]
+            position += 10 + (3 * (2 << (packed & 7)) if packed & 0x80 else 0) + 1  # + LZW minimum code size
+            images += 1
+        else:
+            return False
+        in_block = True
+    return False
+
+
+def _riff_ok(span: memoryview) -> bool:
+    return len(span) >= 12 and _length_matches(struct.unpack_from("<I", span, 4)[0] + 8, len(span))
+
+
+def _ogg_ok(span: memoryview) -> bool:
+    """The first page: stream structure version 0, the beginning-of-stream flag and a matching page CRC."""
+    if len(span) < 27 or span[4] != 0 or not span[5] & 0x02:
+        return False
+    segments = span[26]
+    if len(span) < 27 + segments:
+        return False
+    page = 27 + segments + sum(span[27:27 + segments])
+    if page > len(span):
+        return False
+    crc = 0
+    for index, value in enumerate(span[:page]):
+        if 22 <= index < 26:
+            value = 0  # the CRC field itself counts as zero
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ _OGG_CRC[(crc >> 24) ^ value]
+    return crc == struct.unpack_from("<I", span, 22)[0]
+
+
+def _id3_ok(span: memoryview) -> bool:
+    """An ID3v2 header (version 2 to 4, syncsafe size) followed by an MPEG audio frame sync."""
+    if len(span) < 10 or span[3] not in (2, 3, 4) or span[4] == 0xFF or any(value & 0x80 for value in span[6:10]):
+        return False
+    end = 10 + ((span[6] << 21) | (span[7] << 14) | (span[8] << 7) | span[9])
+    if span[3] == 4 and span[5] & 0x10:
+        end += 10  # the footer
+    limit = min(len(span), end + MAX_ID3_PADDING)
+    while end < limit and span[end] == 0:
+        end += 1
+    return end + 2 <= len(span) and span[end] == 0xFF and span[end + 1] & 0xE0 == 0xE0
+
+
+def _woff_ok(span: memoryview) -> bool:
+    return len(span) >= 12 and _length_matches(struct.unpack_from(">I", span, 8)[0], len(span))
+
+
+def _mof_ok(span: memoryview) -> bool:
+    # FOMB, compression type 1, compressed size, uncompressed size; the compressed data follows the 16 bytes
+    if len(span) < 16:
+        return False
+    kind, compressed = struct.unpack_from("<II", span, 4)
+    return kind == 1 and _length_matches(16 + compressed, len(span))
+
+
+#: The structure check of each media format: the magic alone does not name it (encrypted data may start with it).
+_MEDIA_CHECKS: Tuple[Tuple[str, Callable[[memoryview], bool]], ...] = (
+    ("PNG image", _png_ok),
+    ("JPEG image", _jpeg_ok),
+    ("GIF image", _gif_ok),
+    ("WebP image", _riff_ok),
+    ("WAVE audio", _riff_ok),
+    ("AVI video", _riff_ok),
+    ("Ogg media", _ogg_ok),
+    ("MP3 audio (ID3 tag)", _id3_ok),
+    ("WOFF font", _woff_ok),
+    ("WOFF2 font", _woff_ok),
+    ("binary MOF data", _mof_ok),
+)
+
+
 def media_format(view: Buffer, offset: int, size: int) -> str:
-    """The name of the media format (:data:`MEDIA_MAGICS`) the ``size`` bytes at ``offset`` start with ("" if none)."""
+    """The media format (:data:`MEDIA_MAGICS`) of the ``size`` bytes at ``offset`` ("" if none).
+
+    The magic number alone is not enough: the format's own structure must
+    agree with the whole resource (a length field matching its size, the
+    trailer at its end, a walk of its blocks or a page CRC), so a payload that
+    merely starts with a media magic is not named.
+    """
     data = ByteReader(view).view
     if offset < 0 or offset >= len(data):
         return ""
-    head = bytes(data[offset:offset + max(0, min(size, 16))])
+    span = data[offset:offset + max(0, min(size, len(data) - offset))]
+    head = bytes(span[:16])
     for magic, second_at, second, name in MEDIA_MAGICS:
         if head.startswith(magic) and (second_at < 0 or head[second_at:second_at + len(second)] == second):
-            return name
+            check = next(check for known, check in _MEDIA_CHECKS if known == name)
+            return name if check(span) else ""
     return ""
 
 

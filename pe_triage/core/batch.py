@@ -16,7 +16,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Tuple
 
-from .render import md_escape, plain_escape
+from .render import limit_messages, md_escape, plain_escape
 from .report import TriageReport
 
 __all__ = [
@@ -85,6 +85,13 @@ class BatchResult:
             text += f" At least {self.not_examined} further file(s) were not examined (beyond the file limit)."
         if self.not_pe:
             text += f" {self.not_pe} file(s) without an MZ header were ignored (not PE files)."
+        unchecked = sum(1 for _, report in self.rows if report.user_content_unchecked)
+        if unchecked:
+            text += (f" {unchecked} file(s) had user content signatures left unchecked (the content search budget "
+                     "was used up).")
+        limited = sum(1 for _, report in self.rows if limit_messages(report))
+        if limited:
+            text += f" {limited} file(s) were triaged only in part because a limit was reached; see their notes."
         return text
 
 
@@ -110,6 +117,10 @@ def batch_to_markdown(result: BatchResult) -> str:
                      f"{md_escape(_anomalies(report))} | {report.sha256} |")
     for relative, reason in result.skipped:
         lines.append(f"| - | {md_escape(relative)} | skipped: {md_escape(reason)} |  |  |")
+    notes = [(relative, note) for relative, report in result.ranked for note in limit_messages(report)]
+    if notes:
+        lines += ["", "Notes (a limit of PE Triage was reached):", ""]
+        lines += [f"- {md_escape(relative)}: {md_escape(note)}" for relative, note in notes]
     return "\n".join(lines) + "\n"
 
 
@@ -120,6 +131,7 @@ def batch_to_text(result: BatchResult) -> str:
         lines.append(f"  User signatures: {plain_escape(result.signature_status)}")
     for relative, report in result.ranked:
         lines.append(f"  {report.score:3} {plain_escape(relative)}: {plain_escape(_detections(report))}")
+        lines += [f"      note: {plain_escape(note)}" for note in limit_messages(report)]
     for relative, reason in result.skipped:
         lines.append(f"    - {plain_escape(relative)}: skipped ({plain_escape(reason)})")
     return "\n".join(lines) + "\n"
@@ -156,7 +168,7 @@ def batch_to_csv(result: BatchResult) -> str:
     for relative, report in result.ranked:
         detections = "; ".join(f"{item.name} ({item.category}, {item.confidence:.2f})" for item in report.detections)
         anomalies = "; ".join(f"{item.name} ({item.severity})" for item in report.anomalies)
-        status = "ok" if report.ok else f"not a PE image: {report.error}"
+        status = "; ".join(["ok"] + limit_messages(report)) if report.ok else f"not a PE image: {report.error}"
         writer.writerow([report.score] + [_cell(value) for value in (
             relative, status, detections, anomalies)] + [report.file_size, report.md5, report.sha1, report.sha256,
                                                          report.imphash])
@@ -183,6 +195,9 @@ def batch_to_dict(result: BatchResult) -> Dict[str, Any]:
             "detections": [{"name": item.name, "category": item.category, "confidence": item.confidence}
                            for item in report.detections],
             "anomalies": [{"name": item.name, "severity": item.severity} for item in report.anomalies],
+            "user_content_unchecked": report.user_content_unchecked,
+            "imports_truncated": report.imports_truncated,
+            "notes": limit_messages(report),
         })
     return {
         "format": BATCH_FORMAT,

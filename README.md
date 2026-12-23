@@ -345,7 +345,8 @@ Files up to 8 MiB and 20,000 signatures are read; a loaded file is cached
 until it changes. Every distinct `content` string is searched once (signatures
 that share it share the result); one triage searches at most 64 GiB in total
 for them, and the number of `content` signatures left unchecked when that
-budget is used up is shown in the report header and logged at warn level.
+budget is used up is shown in the report header and logged at warn level
+(folder triage notes it per file as well).
 
 ## Anomaly checks
 
@@ -391,7 +392,7 @@ summarised in one line.
 | `e_lfanew_unaligned` | low | e_lfanew is not a multiple of 4 |
 | `unusual_directory_count` | low | NumberOfRvaAndSizes is not 16 |
 | `malformed_structure` | low | a structural problem found while parsing, for example a section table or import table cut off by the end of the file (up to 10, then a summary) |
-| `parser_limit_reached` | info | a limit of PE Triage was reached (more than 8192 imported functions, 4096 import or delay-import descriptors, 65536 exports, or 4096 resources or 16384 resource directory entries): the affected count is a lower bound ("at least N"); this is not damage to the file |
+| `parser_limit_reached` | info | a limit of PE Triage was reached (more than 8192 imported functions, 4096 import or delay-import descriptors, or 4096 resources or 16384 resource directory entries): the affected count is a lower bound ("at least N"); this is not damage to the file |
 
 ### Data directories, imports and exports
 
@@ -462,7 +463,7 @@ summarised in one line.
 | `clr_native_entry_point` | info | NATIVE_ENTRYPOINT is set |
 | `high_entropy_section` | medium if executable, low otherwise | section entropy at or above `pe_triage.entropyThreshold` |
 | `high_entropy_resource` | low | RCDATA or custom resources of at least 4 KiB with high entropy (one finding listing them), other than images, audio, fonts and binary MOF data of a recognised format |
-| `compressed_media_resource` | info | such resources that start with the magic number of a compressed media format (PNG, JPEG, GIF, WebP, WAVE, AVI, Ogg, MP3 with an ID3 tag, WOFF, WOFF2, binary MOF): their entropy is the format's own compression; the report's Note column names the format |
+| `compressed_media_resource` | info | such resources that start with the magic number of a compressed media format (PNG, JPEG, GIF, WebP, WAVE, AVI, Ogg, MP3 with an ID3 tag, WOFF, WOFF2, binary MOF) and whose structure agrees with the whole resource (PNG: IHDR first and IEND last; JPEG: ends with EOI; GIF: its blocks lead to the trailer; RIFF, WOFF, WOFF2 and binary MOF: the length field matches the resource size; Ogg: a valid first page CRC; ID3: an MPEG frame after the tag); data that only starts with such a magic stays `high_entropy_resource`. Their entropy is the format's own compression; the report's Note column names the format |
 | `embedded_pe_in_resource` | high | a resource holds a PE image |
 | `resource_loop` | high | the resource tree contains a loop |
 | `resource_tree_malformed` | medium | resource directories or data that are not backed by file data or too deep (reaching the resource limit alone is `parser_limit_reached`) |
@@ -550,6 +551,12 @@ run was cancelled or stopped, the files, the skipped files, `not_examined`
 (at least how many further files the file limit left out) and `not_pe` (files
 without an MZ header)) or as the Markdown table of the report tab. In CSV,
 the skipped row of the first file beyond the limit names the further count.
+When a limit left a file's triage incomplete (user content signatures left
+unchecked, content markers searched in part, an incomplete imphash), the
+summary line counts such files, the CSV `status` cell follows `ok` with the
+notes, each JSON file entry has `user_content_unchecked`, `imports_truncated`
+and `notes`, the Markdown table is followed by the notes, and the notes are
+logged at warn level.
 
 ## Robustness and security
 

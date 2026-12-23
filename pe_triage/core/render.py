@@ -45,6 +45,7 @@ __all__ = [
     "summary_line",
     "limit_notes",
     "imphash_note",
+    "limit_messages",
 ]
 
 _MARKDOWN_PUNCTUATION = frozenset("\\`*_{}[]()#+-.!|~:\"'$%,/;=?@^")
@@ -261,6 +262,14 @@ def imphash_note(report: TriageReport) -> str:
     if report.imphash and report.imports_truncated:
         return "incomplete: computed from the imports read before the parser limits; tools that read more differ"
     return ""
+
+
+def limit_messages(report: TriageReport) -> List[str]:
+    """Every search or hash of ``report`` that a limit left incomplete, as sentences (the log and folder triage)."""
+    notes = limit_notes(report)
+    if imphash_note(report):
+        notes.append(f"The imphash is {imphash_note(report)}.")
+    return notes
 
 
 def _at_least(truncated: bool) -> str:
