@@ -12,8 +12,9 @@ specification of its format or from the tool's own documentation or source
 from __future__ import annotations
 
 import struct
+import zlib
 from dataclasses import dataclass
-from typing import Callable, Optional, Tuple
+from typing import Callable, Dict, Optional, Set, Tuple
 
 from .reader import Buffer, ByteReader
 
@@ -30,6 +31,8 @@ __all__ = [
     "resource_holds_pe",
     "MEDIA_MAGICS",
     "media_format",
+    "MediaChecks",
+    "MAX_MEDIA_CHECK_WORK",
 ]
 
 #: Bytes at the start of the overlay searched for embedded cookies.
@@ -182,18 +185,56 @@ MAX_GIF_BLOCKS = 1 << 20
 MAX_ID3_PADDING = 0x1000
 
 
-def _ogg_crc_table() -> Tuple[int, ...]:
-    table = []
-    for index in range(256):
-        value = index << 24
-        for _ in range(8):
-            value = ((value << 1) ^ 0x04C11DB7) if value & 0x80000000 else value << 1
-        table.append(value & 0xFFFFFFFF)
-    return tuple(table)
+#: Work units the media structure checks of one triage may spend in all (a GIF block counts 1, an Ogg page
+#: 1 per 64 bytes plus 1); a span the budget no longer covers is not named and is counted as unchecked.
+MAX_MEDIA_CHECK_WORK = 1 << 22
+#: GIF blocks walked between two calls of the cancellation poll.
+_GIF_POLL_STEPS = 1 << 12
+
+#: Each byte with its bits in reverse order (Ogg's CRC is not reflected, zlib's is).
+_BIT_REVERSED = bytes(int(f"{index:08b}"[::-1], 2) for index in range(256))
 
 
-#: CRC-32 of an Ogg page (polynomial 0x04C11DB7, not reflected, initial value 0; RFC 3533).
-_OGG_CRC = _ogg_crc_table()
+class _OutOfBudget(Exception):
+    """The media check budget of a triage is spent (internal; never leaves :func:`media_format`)."""
+
+
+class MediaChecks:
+    """The media structure checks of one triage: their results per span, a work budget and the poll.
+
+    Resource entries that point at the same bytes are checked once; the
+    structure walks of all spans together spend at most ``budget`` work
+    units (:data:`MAX_MEDIA_CHECK_WORK`), and ``poll`` (if given) is called
+    regularly during a long walk (an exception it raises propagates).  A span
+    the budget no longer covers is not named and is listed in ``unchecked``.
+    """
+
+    def __init__(self, budget: Optional[int] = None, poll: Optional[Callable[[], None]] = None) -> None:
+        self.remaining = max(0, int(MAX_MEDIA_CHECK_WORK if budget is None else budget))
+        self.poll = poll
+        self.checks = 0  # structure checks run (spans not answered from the stored results)
+        self.unchecked: Set[Tuple[int, int]] = set()  # (offset, size) spans left unchecked by the budget
+        self._results: Dict[Tuple[int, int], str] = {}
+
+    def spend(self, units: int) -> None:
+        """Take ``units`` from the budget, or raise :class:`_OutOfBudget` (the budget is then spent)."""
+        if units > self.remaining:
+            self.remaining = 0
+            raise _OutOfBudget()
+        self.remaining -= units
+
+    def is_unchecked(self, offset: int, size: int) -> bool:
+        return (offset, size) in self.unchecked
+
+
+def _ogg_page_crc(page: bytes) -> int:
+    """CRC-32 of an Ogg page (polynomial 0x04C11DB7, not reflected, initial value 0, no final XOR; RFC 3533).
+
+    Computed by zlib on the bit-reversed bytes: the reflected CRC of reversed
+    input is the bit-reversed non-reflected CRC.
+    """
+    raw = zlib.crc32(page.translate(_BIT_REVERSED), 0xFFFFFFFF) ^ 0xFFFFFFFF  # initial value 0, no final XOR
+    return int(f"{raw:032b}"[::-1], 2)
 
 
 def _tail(span: memoryview) -> bytes:
@@ -220,7 +261,7 @@ def _jpeg_ok(span: memoryview) -> bool:
     return len(span) >= 4 and _tail(span).endswith(b"\xff\xd9")  # the EOI marker ends the image
 
 
-def _gif_ok(span: memoryview) -> bool:
+def _gif_ok(span: memoryview, checks: MediaChecks) -> bool:
     """Walk the GIF blocks (extensions, images and their sub-blocks) to the trailer, which must be reached."""
     size = len(span)
     if size < 13:
@@ -230,36 +271,46 @@ def _gif_ok(span: memoryview) -> bool:
         position += 3 * (2 << (span[10] & 7))  # the global color table
     images = 0
     in_block = False  # inside the data sub-blocks of an extension or image
-    for _ in range(MAX_GIF_BLOCKS):
-        if position >= size:
-            return False
-        if in_block:
-            length = span[position]
-            position += 1 + length
-            in_block = length != 0  # the empty sub-block ends the block
-            continue
-        introducer = span[position]
-        if introducer == 0x3B:
-            return images > 0
-        if introducer == 0x21:
-            position += 2
-        elif introducer == 0x2C:
-            if position + 11 > size:
+    paid = done = 0  # blocks paid from the budget ahead (per group) and blocks walked
+    try:
+        for step in range(MAX_GIF_BLOCKS):
+            if step == paid:
+                if step and checks.poll is not None:
+                    checks.poll()
+                checks.spend(_GIF_POLL_STEPS)
+                paid += _GIF_POLL_STEPS
+            done = step + 1
+            if position >= size:
                 return False
-            packed = span[position + 9]
-            position += 10 + (3 * (2 << (packed & 7)) if packed & 0x80 else 0) + 1  # + LZW minimum code size
-            images += 1
-        else:
-            return False
-        in_block = True
-    return False
+            if in_block:
+                length = span[position]
+                position += 1 + length
+                in_block = length != 0  # the empty sub-block ends the block
+                continue
+            introducer = span[position]
+            if introducer == 0x3B:
+                return images > 0
+            if introducer == 0x21:
+                position += 2
+            elif introducer == 0x2C:
+                if position + 11 > size:
+                    return False
+                packed = span[position + 9]
+                position += 10 + (3 * (2 << (packed & 7)) if packed & 0x80 else 0) + 1  # + LZW minimum code size
+                images += 1
+            else:
+                return False
+            in_block = True
+        return False
+    finally:
+        checks.remaining += max(0, paid - done)  # the unused rest of the last group paid ahead
 
 
 def _riff_ok(span: memoryview) -> bool:
     return len(span) >= 12 and _length_matches(struct.unpack_from("<I", span, 4)[0] + 8, len(span))
 
 
-def _ogg_ok(span: memoryview) -> bool:
+def _ogg_ok(span: memoryview, checks: MediaChecks) -> bool:
     """The first page: stream structure version 0, the beginning-of-stream flag and a matching page CRC."""
     if len(span) < 27 or span[4] != 0 or not span[5] & 0x02:
         return False
@@ -269,12 +320,10 @@ def _ogg_ok(span: memoryview) -> bool:
     page = 27 + segments + sum(span[27:27 + segments])
     if page > len(span):
         return False
-    crc = 0
-    for index, value in enumerate(span[:page]):
-        if 22 <= index < 26:
-            value = 0  # the CRC field itself counts as zero
-        crc = ((crc << 8) & 0xFFFFFFFF) ^ _OGG_CRC[(crc >> 24) ^ value]
-    return crc == struct.unpack_from("<I", span, 22)[0]
+    checks.spend(1 + page // 64)
+    content = bytearray(span[:page])
+    content[22:26] = bytes(4)  # the CRC field itself counts as zero
+    return _ogg_page_crc(bytes(content)) == struct.unpack_from("<I", span, 22)[0]
 
 
 def _id3_ok(span: memoryview) -> bool:
@@ -303,39 +352,55 @@ def _mof_ok(span: memoryview) -> bool:
 
 
 #: The structure check of each media format: the magic alone does not name it (encrypted data may start with it).
-_MEDIA_CHECKS: Tuple[Tuple[str, Callable[[memoryview], bool]], ...] = (
-    ("PNG image", _png_ok),
-    ("JPEG image", _jpeg_ok),
+_MEDIA_CHECKS: Tuple[Tuple[str, Callable[[memoryview, MediaChecks], bool]], ...] = (
+    ("PNG image", lambda span, checks: _png_ok(span)),
+    ("JPEG image", lambda span, checks: _jpeg_ok(span)),
     ("GIF image", _gif_ok),
-    ("WebP image", _riff_ok),
-    ("WAVE audio", _riff_ok),
-    ("AVI video", _riff_ok),
+    ("WebP image", lambda span, checks: _riff_ok(span)),
+    ("WAVE audio", lambda span, checks: _riff_ok(span)),
+    ("AVI video", lambda span, checks: _riff_ok(span)),
     ("Ogg media", _ogg_ok),
-    ("MP3 audio (ID3 tag)", _id3_ok),
-    ("WOFF font", _woff_ok),
-    ("WOFF2 font", _woff_ok),
-    ("binary MOF data", _mof_ok),
+    ("MP3 audio (ID3 tag)", lambda span, checks: _id3_ok(span)),
+    ("WOFF font", lambda span, checks: _woff_ok(span)),
+    ("WOFF2 font", lambda span, checks: _woff_ok(span)),
+    ("binary MOF data", lambda span, checks: _mof_ok(span)),
 )
 
 
-def media_format(view: Buffer, offset: int, size: int) -> str:
+def media_format(view: Buffer, offset: int, size: int, checks: Optional[MediaChecks] = None) -> str:
     """The media format (:data:`MEDIA_MAGICS`) of the ``size`` bytes at ``offset`` ("" if none).
 
     The magic number alone is not enough: the format's own structure must
     agree with the whole resource (a length field matching its size, the
     trailer at its end, a walk of its blocks or a page CRC), so a payload that
-    merely starts with a media magic is not named.
+    merely starts with a media magic is not named.  ``checks`` shares the
+    results and the work budget between the calls of one triage (default: a
+    fresh :class:`MediaChecks` for this call); a span the budget does not
+    cover is not named and is recorded in ``checks.unchecked``.
     """
     data = ByteReader(view).view
     if offset < 0 or offset >= len(data):
         return ""
     span = data[offset:offset + max(0, min(size, len(data) - offset))]
+    if checks is None:
+        checks = MediaChecks()
+    key = (offset, len(span))
+    known = checks._results.get(key)
+    if known is not None:
+        return known
+    result = ""
     head = bytes(span[:16])
     for magic, second_at, second, name in MEDIA_MAGICS:
         if head.startswith(magic) and (second_at < 0 or head[second_at:second_at + len(second)] == second):
-            check = next(check for known, check in _MEDIA_CHECKS if known == name)
-            return name if check(span) else ""
-    return ""
+            check = next(check for known_name, check in _MEDIA_CHECKS if known_name == name)
+            checks.checks += 1
+            try:
+                result = name if check(span, checks) else ""
+            except _OutOfBudget:
+                checks.unchecked.add(key)
+            break
+    checks._results[key] = result
+    return result
 
 
 def find_pyinstaller_cookie(data: Buffer) -> Optional[PyInstallerCookie]:

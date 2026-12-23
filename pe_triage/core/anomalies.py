@@ -26,7 +26,7 @@ from .entropy import entropy_of_counts, histogram, range_entropies, span_entropi
 from .entry import EntryChain, follow_entry
 from .errors import ParseError
 from .loadconfig import GUARD_CF_INSTRUMENTED, XP_COMPATIBLE_SIZE
-from .overlay import OverlayInfo, classify_overlay, media_format, resource_holds_pe
+from .overlay import MAX_MEDIA_CHECK_WORK, MediaChecks, OverlayInfo, classify_overlay, media_format, resource_holds_pe
 from .pe_parser import (
     DIR_ARCHITECTURE,
     DIR_BASERELOC,
@@ -260,8 +260,10 @@ def overlay_breakdown(pe: PEInfo, data: Buffer, overlay: Optional[OverlayInfo] =
 class _Checks:
     def __init__(self, pe: PEInfo, reader: ByteReader, now: int, threshold: float, entropies: Sequence[float],
                  computed_checksum: Optional[int], file_name: str, chain: EntryChain, overlay: OverlayInfo,
-                 rich: Optional[RichHeader], poll: Optional[Callable[[], None]] = None) -> None:
+                 rich: Optional[RichHeader], poll: Optional[Callable[[], None]] = None,
+                 media_checks: Optional[MediaChecks] = None) -> None:
         self.poll = poll
+        self.media_checks = media_checks if media_checks is not None else MediaChecks(poll=poll)
         self.pe = pe
         self.reader = reader
         self.now = now
@@ -963,10 +965,14 @@ class _Checks:
             values = span_entropies(view, [span for _, span in ranges], self.poll)
             hot = []
             media = []
+            unchecked = 0
             for (entry, (low, high)), value in zip(ranges, values):
                 if value < self.threshold:
                     continue
-                kind = media_format(view, low, high - low)
+                # resources sharing their bytes are checked once; all checks share one work budget
+                kind = media_format(view, low, high - low, self.media_checks)
+                if self.media_checks.is_unchecked(low, high - low):
+                    unchecked += 1
                 if kind:
                     media.append((entry, value, kind))  # a format's own compression, not a hidden payload
                 else:
@@ -982,6 +988,9 @@ class _Checks:
                 self.add("high_entropy_resource", SEVERITY_LOW,
                          f"{len(hot)} RCDATA or custom resource(s) with high entropy (compressed or encrypted "
                          f"payloads): {shown}" + (", ..." if len(hot) > 6 else ""))
+            if unchecked:
+                self._limit(f"resources: {unchecked} high-entropy resource(s) not checked for a media format "
+                            f"after {MAX_MEDIA_CHECK_WORK} units of structure checks; they count as high entropy")
         for entry in tree.of_type(RT_VERSION)[:1]:
             if entry.offset is None:
                 continue
@@ -1098,6 +1107,7 @@ def score_anomalies(
     chain: Optional[EntryChain] = None,
     overlay: Optional[OverlayInfo] = None,
     poll: Optional[Callable[[], None]] = None,
+    media_checks: Optional[MediaChecks] = None,
 ) -> List[Anomaly]:
     """Run every anomaly check on ``pe`` (parsed from ``data``), most severe first.
 
@@ -1106,7 +1116,8 @@ def score_anomalies(
     checks that compare names in the file with its actual name.  The other
     keyword arguments may be passed when the caller already has them;
     ``poll`` is called once per MiB of counted data (an exception it raises,
-    for example to cancel, propagates).
+    for example to cancel, propagates).  ``media_checks`` shares the media
+    structure check results and work budget with other steps of a triage.
     """
     reader = ByteReader(data)
     if section_entropies is None:
@@ -1125,7 +1136,8 @@ def score_anomalies(
     except ParseError:
         rich = None  # data is not the buffer pe was parsed from
     checks = _Checks(pe, reader, int(time.time()) if now is None else int(now), float(entropy_threshold),
-                     list(section_entropies), computed_checksum, str(file_name), chain, overlay, rich, poll)
+                     list(section_entropies), computed_checksum, str(file_name), chain, overlay, rich, poll,
+                     media_checks)
     for check in (checks.sections, checks.headers, checks.directories, checks.entry_point, checks.checksum,
                   checks.timestamps, checks.imports_and_entropy, checks.overlay, checks.certificate, checks.tls,
                   checks.rich, checks.clr, checks.exports, checks.resources, checks.dll_characteristics,

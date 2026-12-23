@@ -15,7 +15,7 @@ from .entropy import range_entropies, span_entropies
 from .entry import follow_entry
 from .errors import ParseError
 from .imphash import compute_imphash
-from .overlay import OverlayInfo, classify_overlay, media_format, resource_holds_pe
+from .overlay import MediaChecks, OverlayInfo, classify_overlay, media_format, resource_holds_pe
 from .pe_parser import (
     DLL_CHARACTERISTICS,
     FILE_CHARACTERISTICS,
@@ -260,6 +260,7 @@ def _key(value: object) -> str:
 
 
 def _resources(pe, view: memoryview, threshold: float, poll: Optional[Callable[[], None]] = None,
+               media_checks: Optional[MediaChecks] = None,
                ) -> Tuple[Tuple[ResourceSummary, ...], Tuple[Tuple[str, str], ...], str, bool]:
     tree = pe.resources
     if tree is None:
@@ -290,7 +291,7 @@ def _resources(pe, view: memoryview, threshold: float, poll: Optional[Callable[[
             kind = "PE image"
         elif end > start and value >= threshold and (isinstance(entry.type, str) or entry.type == RT_RCDATA):
             # as high_entropy_resource: a known compressed format (an image, audio, a font) is named instead
-            kind = media_format(view, start, end - start) or "high entropy"
+            kind = media_format(view, start, end - start, media_checks) or "high entropy"
         summaries.append(ResourceSummary(entry.type_name, _key(entry.name), entry.language, entry.data_rva,
                                          entry.size, round(value, 3), kind))
     return tuple(summaries), version, level, version_truncated
@@ -366,7 +367,9 @@ def triage(
         tls = parse_tls_directory(content, pe)
     except ParseError:
         tls = None
-    resources, version_info, manifest_level, version_truncated = _resources(pe, view, float(entropy_threshold), poll)
+    media_checks = MediaChecks(poll=poll)  # one media check budget and result store for the whole triage
+    resources, version_info, manifest_level, version_truncated = _resources(pe, view, float(entropy_threshold), poll,
+                                                                            media_checks)
     chain = follow_entry(pe, content)
     overlay = classify_overlay(content, pe.overlay_offset) if pe.overlay_offset is not None else OverlayInfo()
     step("matching packer and compiler signatures")
@@ -376,7 +379,7 @@ def triage(
     step("scoring anomalies")
     anomalies = score_anomalies(pe, content, moment, entropy_threshold, section_entropies=entropies,
                                 computed_checksum=computed, file_name=str(name), chain=chain, overlay=overlay,
-                                poll=poll)
+                                poll=poll, media_checks=media_checks)
     breakdown = overlay_breakdown(pe, content, overlay)
     certificates: Tuple[CertificateSummary, ...] = ()
     if pe.certificate is not None:
