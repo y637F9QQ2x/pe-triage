@@ -596,9 +596,9 @@ logged at warn level.
   routines), stub version ranges, the PECompact, MPRESS, ASPack and
   Themida/WinLicense version heuristics, proprietary .NET protector names,
   installer product strings, and the Visual Basic project header, Obsidium,
-  Obfuscar, Crypto Obfuscator and Eazfuscator.NET checks. Their only sources
-  are third-party signature collections or vendor code, or no public primary
-  source for them was found.
+  Obfuscar, Crypto Obfuscator and Eazfuscator.NET checks. They come from
+  third-party signature collections or vendor code, or have no public primary
+  source that could be traced.
 - UPX's pack header is not decoded or checked, and there is no
   `upx_modified` anomaly. Reading and validating the pack header and
   unpacking the file are done by the separate
@@ -697,15 +697,15 @@ shared the tools below. We are grateful to them.
 
 PE Anomaly Triage works alongside Binary Ninja's own Triage Summary. Compared
 with that view, it adds the anomaly checks and score, toolchain
-identification with its evidence, the imphash and Rich header hash with the
-Rich header checks, the recomputed PE checksum, entropy against a threshold
-with the overlay type, user signatures, annotations in the view (TLS
-callbacks keep names such as the loader's `_TLS_Entry_<n>`), the stored and
-exported report, and folder triage (see [Features](#features)). To name
-packers and protectors by their stub code, use a dedicated detector such as
-Detect It Easy or Exeinfo PE. No code from these projects is used (from
-Binary Ninja, the plugin uses only its public Python API); this
-implementation follows the public Microsoft PE/COFF and ECMA-335
+identification with its evidence, the imphash, the Rich header hash and Rich
+header checks, the recomputed PE checksum, section, resource and overlay
+entropy against a configurable threshold, the overlay type, user signatures,
+annotations in the view (TLS callbacks keep names such as the loader's
+`_TLS_Entry_<n>`), the stored and exported report, and folder triage (see
+[Features](#features)). To name packers and protectors by their stub code, use
+a dedicated detector such as Detect It Easy or Exeinfo PE. No code from these
+projects is used (from Binary Ninja, the plugin uses only its public Python
+API); this implementation follows the public Microsoft PE/COFF and ECMA-335
 documentation, and the only material taken from these projects is pefile's
 ordinal tables and the character rules of its imphash (MIT, with their
 notice), so that the hashes match. PE Anomaly Triage is not affiliated with
