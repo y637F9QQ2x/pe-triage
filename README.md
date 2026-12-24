@@ -9,6 +9,8 @@ one command.
 The report opens in a Binary Ninja report tab (addresses are links into the
 view), is stored in the analysis database and can be exported as JSON or
 Markdown. Everything runs locally in pure Python; nothing is sent anywhere.
+The menu, the tags, the comments and the report header use the short label
+"PE Triage".
 
 ## Contents
 
@@ -22,7 +24,7 @@ Markdown. Everything runs locally in pure Python; nothing is sent anywhere.
 - [Anomaly checks](#anomaly-checks)
 - [Rich header, imphash, checksum and TLS](#rich-header-imphash-checksum-and-tls)
 - [Stored data and export](#stored-data-and-export)
-- [Robustness and security](#robustness-and-security)
+- [File access and input limits](#file-access-and-input-limits)
 - [Limitations](#limitations)
 - [Prior art](#prior-art)
 - [Development](#development)
@@ -31,7 +33,7 @@ Markdown. Everything runs locally in pure Python; nothing is sent anywhere.
 
 ## Features
 
-**Triage file** reads the file behind the open view and reports:
+The Triage file command reads the file behind the open view and reports:
 
 - more than 100 structural and statistical anomaly checks, combined into a
   0-100 score;
@@ -54,14 +56,14 @@ Markdown. Everything runs locally in pure Python; nothing is sent anywhere.
   version information, the manifest's execution level, exports, the
   certificate table, the PE checksum and the PDB path.
 
-No packer or protector byte signatures are built in (see
-[Limitations](#limitations)). UPX is recognised by its section names and its
-`UPX!` magic; other packing shows in the anomalies it causes (high entropy,
-few imports, writable code) and can be named through your own signature file.
+UPX is recognised by its section names and its `UPX!` magic. Other packers
+and protectors are named only through your own signature file, because the
+plugin ships no packer or protector byte signatures (see
+[Limitations](#limitations)); packing still shows in the anomalies it causes.
 
-**Triage folder...** does the same for every PE file in a folder (without
+Triage folder... does the same for every PE file in a folder (without
 opening them in Binary Ninja or changing any database) and shows a table
-sorted by anomaly score; **Export folder triage...** saves that table as CSV,
+sorted by anomaly score; Export folder triage... saves that table as CSV,
 JSON or Markdown.
 
 ## Requirements
@@ -72,8 +74,8 @@ JSON or Markdown.
 
 ## Install
 
-Use the Extension Manager (`Plugins > Manage Extensions`) once the plugin is
-listed there. To install manually, copy or clone this repository into the
+Install from the Extension Manager (`Plugins > Manage Extensions`). To
+install manually, copy or clone this repository into the
 Binary Ninja user plugin folder (`Plugins > Open Plugin Folder...`) and restart
 Binary Ninja. The name of the folder does not matter. If the plugin cannot be
 loaded (for example because of an incompatible Binary Ninja API), the reason
@@ -82,7 +84,7 @@ is written to the Binary Ninja log instead of the menu silently missing.
 ## Usage
 
 All commands are in the `Plugins > PE Triage` menu. Commands that need a
-stored report are enabled only when the database holds one; **Triage file**
+stored report are enabled only when the database holds one; Triage file
 is enabled for PE views and for views of files that start with `MZ`.
 
 | Command | What it does |
@@ -95,7 +97,7 @@ is enabled for PE views and for views of files that start with `MZ`.
 | Plugins > PE Triage > Triage folder... | Asks for a folder and triages every PE file in it and its subfolders (at most 5000 files; the first further file and unreadable subfolders are listed as skipped, and the summary says how many further files, at least, were not examined; files that do not start with `MZ` are ignored and counted) without opening them; shows a table sorted by anomaly score. Nothing is written to any database or file. A file whose triage fails (for example with `MemoryError`) is listed as skipped with the reason and the run goes on; an error that stops the run is shown in a message box, and the files triaged until then are still listed (also after a cancel). |
 | Plugins > PE Triage > Export folder triage... | Writes the table of the last folder triage of this session to a file: CSV (one row per file, all detections and anomalies; cells that a spreadsheet would read as a formula are prefixed with `'`), JSON (`"format": "pe-triage-batch"`) or Markdown, chosen by the extension of the file name (CSV without one). Enabled once a folder has been triaged; the table is kept until Binary Ninja exits. |
 
-In a PE view, **Triage file** also (as configured in the settings):
+In a PE view, Triage file also (as configured in the settings):
 
 - writes a comment with the summary at the entry point, for example
   `[PE Triage] entry point; anomaly score 65/100; packer: UPX (0.96); compiler: Microsoft Visual C++`
@@ -105,9 +107,8 @@ In a PE view, **Triage file** also (as configured in the settings):
 - for every TLS callback, creates a function if there is none, names it
   `tls_callback_N` (N counted from 0, as in the report) if the address has no
   symbol, and adds the comment `TLS callback N (N+1 of M), runs before the
-  entry point`; in a PE view, Binary Ninja's PE loader has already created
-  functions named `_TLS_Entry_<n>` at the callbacks backed by file data, and
-  those names are kept;
+  entry point`; functions and names that Binary Ninja's PE loader already
+  gave the callbacks (see [Prior art](#prior-art)) are kept;
 - adds `PE Triage` tags (listed in the Tags sidebar) at the entry point, its
   jump target, the TLS callbacks, high-entropy sections and resources that
   hold a PE image or a high-entropy payload (not images, audio, fonts or
@@ -159,8 +160,7 @@ says so under the table, and values below 0.50 are labelled "possible".
 Every built-in identifier below is a single name, string or magic number that
 the tool writes into the files it produces, or that a public format
 specification defines; `pe_triage/core/PROVENANCE.md` names the public source
-of each one. No byte patterns of packer stubs, protector stubs or compiler
-start-up code are built in.
+of each one.
 
 ### Section names
 
@@ -173,8 +173,8 @@ Exact matches of the stored 8-byte section name (ignoring case):
 | WiX Burn bootstrapper | installer | 0.95 | `.wixburn` |
 | D (DMD/LDC) | compiler | 0.6 | `.minfo`, `._deh` |
 
-Sections with blank or unprintable names are reported by the anomaly
-`unusual_section_names`, not attributed to a tool.
+Sections with blank or unprintable names are reported only by the anomaly
+`unusual_section_names`.
 
 ### Imports, headers and the Rich header
 
@@ -303,8 +303,8 @@ header.
 
 Set `pe_triage.signatureFile` to a PEiD-style `userdb.txt` file or to a JSON
 file to check your own signatures in addition to the built-in identifiers.
-This is the place for packer and protector byte signatures, which are not
-built in; use files that you are entitled to use. Matches are detections of
+Packer and protector byte signatures belong here; use files that you are
+entitled to use. Matches are detections of
 the category `user` (or the category the JSON entry names) whose evidence
 names the file. A file that cannot be read is reported in the report header
 and the log; triage then runs with the built-in identifiers only. Entries that
@@ -494,44 +494,46 @@ summarised in one line.
 
 ## Rich header, imphash, checksum and TLS
 
-- **Rich header**: located through the `Rich` marker before the PE header and
-  decoded back to the `DanS` start, as described in Daniel Pistelli's public
-  article "Microsoft's Rich Signature (undocumented)". Each entry is shown
-  with its product id, build number and count. Product ids are not named:
-  Microsoft publishes no table of them, so no such table is bundled. The key
-  is checked against the checksum link.exe computes over the DOS header and
-  stub (without `e_lfanew`) and the entries, and the padding after `DanS` is
-  checked. The Rich header hash is the MD5 of the decoded header, the value
-  pefile's `get_rich_header_hash()` returns.
-- **Imphash**: the MD5 of `dll.function` strings joined by commas, in import
-  order, as pefile's `get_imphash()` computes it (the definition is
-  Mandiant's, 2014): names lower-cased, `.dll`, `.ocx` and `.sys` removed,
-  imports by ordinal named through pefile's tables for `oleaut32.dll`,
-  `ws2_32.dll` and `wsock32.dll` and as `ord<N>` otherwise, and the same names
-  skipped. Delay-load imports are not part of it, as in pefile. When the
-  import table exceeds the parser limits, the Imphash row marks the value as
-  incomplete (it covers only the imports read).
-- **Checksum**: the algorithm of imagehlp's `CheckSumMappedFile`.
-- **TLS callbacks**: read from the TLS directory's zero-terminated callback
-  array (at most 256). Arrays that are filled in at run time are not visible in
-  the file.
-- **Entropy**: section entropy uses the file data the loader maps (raw
-  pointers rounded down to 512 bytes, as in pefile); every byte of the file is
-  counted once even with many sections, and the whole-file entropy is
-  reported too.
-- Also reported: the PDB path from a CodeView (`RSDS` or `NB10`) debug record,
-  the decoded file and DLL characteristics, delay imports, exports, the
-  version information, the manifest's execution level, the 64 largest
-  resources with their entropy, the certificate entries and the overlay type.
+The Rich header is located through the `Rich` marker before the PE header and
+decoded back to the `DanS` start, as described in Daniel Pistelli's public
+article "Microsoft's Rich Signature (undocumented)". Each entry is shown with
+its product id (a number; see [Limitations](#limitations)), build number and
+count. The key is checked against the checksum link.exe computes over the
+DOS header and stub (without `e_lfanew`) and the entries, and the padding
+after `DanS` is checked. The Rich header hash is the MD5 of the decoded
+header, the value pefile's `get_rich_header_hash()` returns.
+
+The imphash is the MD5 of `dll.function` strings joined by commas, in import
+order, as pefile's `get_imphash()` computes it (the definition is Mandiant's,
+2014): names lower-cased, `.dll`, `.ocx` and `.sys` removed, imports by
+ordinal named through pefile's tables for `oleaut32.dll`, `ws2_32.dll` and
+`wsock32.dll` and as `ord<N>` otherwise, and the same names skipped.
+Delay-load imports are left out of it, as in pefile. When the import table
+exceeds the parser limits, the Imphash row marks the value as incomplete (it
+covers only the imports read).
+
+The PE checksum is computed with the algorithm of imagehlp's
+`CheckSumMappedFile`. TLS callbacks are read from the TLS directory's
+zero-terminated callback array (at most 256); arrays that are filled in at
+run time cannot be seen in the file.
+
+Section entropy uses the file data the loader maps (raw pointers rounded down
+to 512 bytes, as in pefile). Every byte of the file is counted once even with
+many sections, and the whole-file entropy is reported too.
+
+Also reported: the PDB path from a CodeView (`RSDS` or `NB10`) debug record,
+the decoded file and DLL characteristics, delay imports, exports, the version
+information, the manifest's execution level, the 64 largest resources with
+their entropy, the certificate entries and the overlay type.
 
 ## Stored data and export
 
 The report is stored as versioned JSON in the database metadata under the key
 `pe_triage.state`, together with the addresses that got a comment, function,
-name or tag. **Export report as JSON...** writes the report itself
+name or tag. Export report as JSON... writes the report itself
 (`"format": "pe-triage-report"`, `"schema": 2`) with sorted keys, including
 the triage time, PE Triage version, entropy threshold and user signature
-file. **Export report as Markdown...** writes the report as shown in the
+file. Export report as Markdown... writes the report as shown in the
 report tab. Stored and exported documents are read back with strict checks;
 documents of schema 1 (PE Triage 1.0) are still read, and a corrupt or newer
 document is reported with the reason. Fields added later (such as
@@ -542,7 +544,7 @@ flag is taken from the `reproducible_build` finding and the overlay is shown
 without the breakdown. Reports stored by earlier versions keep the detections
 they were made with until the file is triaged again.
 
-**Export folder triage...** writes the folder summary as CSV (columns
+Export folder triage... writes the folder summary as CSV (columns
 `score`, `file`, `status`, `detections`, `anomalies`, `file_size`, `md5`,
 `sha1`, `sha256`, `imphash`; skipped files have an empty score and the reason
 in `status`), as JSON (`"format": "pe-triage-batch"`, `"schema": 1`, with the
@@ -558,19 +560,23 @@ notes, each JSON file entry has `user_content_unchecked`, `imports_truncated`
 and `notes`, the Markdown table is followed by the notes, and the notes are
 logged at warn level.
 
-## Robustness and security
+## File access and input limits
 
-- No network access, no telemetry, no `eval`/`exec`, no subprocesses. Files are
-  written only by the export commands, to the path you choose, and read only
-  from the file behind the view, the folder you choose and the signature file
-  you configure. No file is ever deleted.
+- Files are written only by the export commands, to the path you choose, and
+  read only from the file behind the view, the folder you choose and the
+  signature file you configure; the plugin deletes none.
+  `tests/test_structure.py` (`test_no_dynamic_code_execution_network_or_processes`)
+  checks every module of the plugin for network and subprocess modules and for
+  calls such as `eval` and `exec`.
 - The parsers use a bounds-checked reader and hard limits: 2048 sections, 4096
   import and delay-import descriptors, 8192 imported functions, 65536 exports,
   4096 resources (three levels, loop detection), 512-byte names, 64 debug
   entries, 256 TLS callbacks, 32 metadata streams, 16 certificate entries, four
   entry-point jumps, a 64 KiB window for the Rich header, 16 MiB for stored
-  JSON and 8 MiB for signature files. Malformed input raises one error type,
-  never a crash; a damaged table is skipped and reported.
+  JSON and 8 MiB for signature files. Malformed input raises the plugin's own
+  `ParseError` (`pe_triage/core/errors.py`); `tests/test_core_fuzz.py` feeds
+  every parser seeded mutations (`random.Random(42)`) and fails on any other
+  exception. A damaged table is skipped and reported.
 - Names taken from the file are escaped in the Markdown report, so a crafted
   section, resource, version or file name cannot inject markup or links.
 
@@ -578,31 +584,28 @@ logged at warn level.
 
 - No packer or protector byte signatures are built in. Identifying packers and
   protectors by their stub code is the work of dedicated signature collections
-  and tools (see [Prior art](#prior-art)); this plugin does not copy or
-  redistribute such signatures. Without a user signature file, packed files
-  are recognised only by the anomalies packing causes (high entropy, few
+  and tools (see [Prior art](#prior-art)), and this plugin copies and
+  redistributes none of theirs. Unless a user signature matches, packing
+  other than UPX shows only in the anomalies it causes (high entropy, few
   imports, writable and executable sections, an entry point outside the code
-  section) and UPX by its section names and `UPX!` magic. Other packers and
-  protectors (and UPX whose section names and `UPX!` magic were both
-  changed) are not named unless a user signature matches.
-- For the same reason, several identifications of earlier versions were
-  removed: entry-point and start-up code signatures (packers, protectors, the
-  Microsoft, Borland, Tiny C, Digital Mars, Free Pascal, PureBasic and other
-  compilers' start-up routines), stub version ranges, the PECompact, MPRESS,
-  ASPack and Themida/WinLicense version heuristics, proprietary .NET
-  protector names, installer product strings, and the Visual Basic project
-  header, Obsidium, Obfuscar, Crypto Obfuscator and Eazfuscator.NET checks.
-  They came from third-party signature collections or vendor code, or could
-  not be traced to a public primary source.
-- UPX's pack header is not decoded or checked. Earlier versions did both
-  (and reported the `upx_modified` anomaly); PE Anomaly Triage now stays a
-  general triage tool that recognises UPX by its section names and `UPX!`
-  magic, and leaves reading and validating the pack header and unpacking
-  the file to the separate
+  section), and a UPX file whose section names and `UPX!` magic were both
+  changed stays unnamed.
+- For the same reason, these identifications are left out: entry-point and
+  start-up code signatures (packers, protectors, the Microsoft, Borland, Tiny
+  C, Digital Mars, Free Pascal, PureBasic and other compilers' start-up
+  routines), stub version ranges, the PECompact, MPRESS, ASPack and
+  Themida/WinLicense version heuristics, proprietary .NET protector names,
+  installer product strings, and the Visual Basic project header, Obsidium,
+  Obfuscar, Crypto Obfuscator and Eazfuscator.NET checks. Their only sources
+  are third-party signature collections or vendor code, or no public primary
+  source for them was found.
+- UPX's pack header is not decoded or checked, and there is no
+  `upx_modified` anomaly. Reading and validating the pack header and
+  unpacking the file are done by the separate
   [UPX Unpacker](https://github.com/y637F9QQ2x/upx-unpacker) plugin.
 - Rich header product ids are shown as numbers: Microsoft publishes no table
-  of their names, so none is bundled; the Rich header therefore no longer
-  names the exact MSVC toolset, and its linker entry is not compared with the
+  of their names, so none is bundled. The Rich header therefore does not
+  name the exact MSVC toolset, and its linker entry is not compared with the
   optional header. Binary Ninja's Triage Summary view shows its own names for
   these entries ("Compiler(s) Used").
 - Compiler detection covers the toolchains listed above. Several are found
@@ -618,7 +621,9 @@ logged at warn level.
 - Versions: only the tools listed under "with the version" above report one.
 - PyInstaller's cookie is decoded (the Python version and library name and the
   archive sizes); the archive itself is not unpacked or listed.
-- The Authenticode certificate is parsed structurally, not verified.
+- The certificate table is parsed and its entries are checked as listed
+  under the `certificate_*` anomalies; the Authenticode signature itself is
+  not verified.
 - The imphash matches pefile for well-formed import tables (checked on 2,200
   Windows and toolchain binaries during development). pefile discards some
   malformed tables that are read here, so values for such files can differ.
@@ -690,29 +695,21 @@ shared the tools below. We are grateful to them.
   "Microsoft's Rich Signature (undocumented)" (NTCore) describes the Rich
   header.
 
-PE Anomaly Triage is a modest, partial helper that works alongside Binary
-Ninja's own Triage Summary. Compared with that view, it adds an anomaly score
-from more than 100 named structural and statistical checks; compiler,
-run-time, installer and bundler identification with the evidence that matched;
-the imphash and the Rich header hash (both as pefile computes them) and a
-check of the Rich header's checksum and padding; the PE checksum recomputed
-and compared with the stored one; section, resource and overlay entropy
-against a configurable threshold, and the overlay type; optional PEiD-style
-user signatures; comments and tags in the binary view (TLS callbacks keep any
-function and name they already have, such as the loader's `_TLS_Entry_<n>`,
-and get a function or the name `tls_callback_N` only where one is missing);
-the report stored in the database and exported as JSON or Markdown; and folder
-triage, which ranks the PE files in a folder and its subfolders by anomaly
-score without opening them in Binary Ninja and exports the table as CSV, JSON
-or Markdown. For identifying packers and protectors, the dedicated detectors
-above, such as Detect It Easy and Exeinfo PE, remain far more complete, and we
-recommend them. No code from these projects is used (from Binary Ninja, the
-plugin uses only its public Python API); this implementation follows the
-public Microsoft PE/COFF and ECMA-335 documentation, and the only material
-taken from these projects is pefile's ordinal tables and the character rules
-of its imphash (MIT, with their notice), so that the hashes match. PE Anomaly
-Triage is not affiliated with or endorsed by any of these projects or their
-authors.
+PE Anomaly Triage works alongside Binary Ninja's own Triage Summary. Compared
+with that view, it adds the anomaly checks and score, toolchain
+identification with its evidence, the imphash and Rich header hash with the
+Rich header checks, the recomputed PE checksum, entropy against a threshold
+with the overlay type, user signatures, annotations in the view (TLS
+callbacks keep names such as the loader's `_TLS_Entry_<n>`), the stored and
+exported report, and folder triage (see [Features](#features)). To name
+packers and protectors by their stub code, use a dedicated detector such as
+Detect It Easy or Exeinfo PE. No code from these projects is used (from
+Binary Ninja, the plugin uses only its public Python API); this
+implementation follows the public Microsoft PE/COFF and ECMA-335
+documentation, and the only material taken from these projects is pefile's
+ordinal tables and the character rules of its imphash (MIT, with their
+notice), so that the hashes match. PE Anomaly Triage is not affiliated with
+or endorsed by any of these projects or their authors.
 
 ## Development
 
@@ -728,11 +725,12 @@ python -m coverage run -m pytest tests/ -v
 python -m coverage report
 ```
 
-pefile serves as a reference implementation when it is installed. The suite
-covers known-answer vectors, synthetic PE32 and PE32+ images from a test-only
-builder (every fixture is synthetic; no real program's bytes are included),
-every built-in identifier and anomaly check, seeded fuzzing
-(`random.Random(42)`) of every parser, JSON round trips, the Binary Ninja glue
+When pefile is installed, the tests compare the imphash, Rich header hash,
+checksum, entropy and TLS callbacks with its results (those tests are skipped
+otherwise). The suite covers known-answer vectors, synthetic PE32 and PE32+
+images from a test-only builder (every fixture is synthetic; no real
+program's bytes are included), every built-in identifier and anomaly check,
+seeded fuzzing (`random.Random(42)`) of every parser, JSON round trips, the Binary Ninja glue
 and static rules (standard-library-only core, forbidden calls, Python 3.10
 syntax, `plugin.json`, the provenance record).
 
