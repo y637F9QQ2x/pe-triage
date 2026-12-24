@@ -56,10 +56,10 @@ The Triage file command reads the file behind the open view and reports:
   version information, the manifest's execution level, exports, the
   certificate table, the PE checksum and the PDB path.
 
-UPX is recognised by its section names and its `UPX!` magic. Other packers
-and protectors are named only through your own signature file, because the
-plugin ships no packer or protector byte signatures (see
-[Limitations](#limitations)); packing still shows in the anomalies it causes.
+UPX is recognised by its section names and its `UPX!` magic. Other packing
+can be named through your own signature file, because the plugin ships no
+packer or protector byte signatures (see [Limitations](#limitations)); it
+still shows in the anomalies it causes.
 
 Triage folder... does the same for every PE file in a folder (without
 opening them in Binary Ninja or changing any database) and shows a table
