@@ -1,4 +1,4 @@
-# PE Triage is a Binary Ninja plugin, not an installable Python distribution.
+# PE Anomaly Triage is a Binary Ninja plugin, not an installable Python distribution.
 # This file only configures the development tools.
 
 [tool.pytest.ini_options]
