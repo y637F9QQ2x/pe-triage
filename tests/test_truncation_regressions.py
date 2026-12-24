@@ -33,7 +33,7 @@ def _row(report, key: str) -> str:
     return next(line[len(prefix):] for line in render_text(report).splitlines() if line.startswith(prefix))
 
 
-# -- A-A1: capped import, export and resource counts are lower bounds ----------------------------
+# -- capped import, export and resource counts are lower bounds ----------------------------
 
 def test_capped_import_counts_are_shown_as_at_least(monkeypatch):
     data = PEBuilder(imports=[("KERNEL32.dll", ["A", "B", "C"])],
@@ -103,7 +103,7 @@ def test_the_truncation_flags_are_validated(key):
         report_from_dict(document)
 
 
-# -- A-A2: cap notices survive the problem caps and the [:4] details ----------------------------
+# -- cap notices survive the problem caps and the [:4] details ----------------------------
 
 def _many_unbacked_leaves(count: int) -> bytes:
     """A resource tree root with ``count`` data entries whose data RVAs are not backed by the file."""
@@ -150,7 +150,7 @@ def test_the_certificate_finding_keeps_the_cap_notice_and_counts_the_rest():
     assert detail.endswith(f" ({2 * MAX_CERTIFICATES + 1 - 4} more)")
 
 
-# -- A-A3, A-A4: user signature files -----------------------------------------------------------
+# -- user signature files -----------------------------------------------------------
 
 def test_every_json_signature_over_the_cap_is_counted(monkeypatch):
     monkeypatch.setattr(userdb_module, "MAX_USER_SIGNATURES", 3)
@@ -178,7 +178,7 @@ def test_overlong_json_content_is_skipped_not_cut():
     assert database.first_problem == f"'long': content is {MAX_CONTENT + 1} bytes of UTF-8, more than {MAX_CONTENT}"
 
 
-# -- A-A5: version information ------------------------------------------------------------------
+# -- version information ------------------------------------------------------------------
 
 def test_complete_version_information_is_not_marked():
     info = parse_version_info(version_info_blob([("CompanyName", "Example"), ("ProductName", "Demo")]))
@@ -216,7 +216,7 @@ def test_a_version_resource_larger_than_the_parsed_part_is_marked():
         .version_info_truncated
 
 
-# -- A-A7: export and forwarder names cut at MAX_EXPORT_NAME ------------------------------------
+# -- export and forwarder names cut at MAX_EXPORT_NAME ------------------------------------
 
 def test_cut_export_and_forwarder_names_are_reported(monkeypatch):
     data = PEBuilder(dll=True, exports=["LongExportName", ("Fwd", "NTDLL.RtlAllocateHeap")],
@@ -229,7 +229,7 @@ def test_cut_export_and_forwarder_names_are_reported(monkeypatch):
     assert "1 forwarder string(s) are not terminated within 6 bytes and are cut short" in exports.problems
 
 
-# -- B-B1: views without a platform ------------------------------------------------------------
+# -- views without a platform ------------------------------------------------------------
 
 def _pe_view(data: bytes):
     info = parse_pe(data)
@@ -259,7 +259,7 @@ def test_tls_callbacks_of_a_view_without_a_platform_keep_the_other_annotations()
     assert adapter.STATE_KEY in view.metadata
 
 
-# -- B-B3: projects ----------------------------------------------------------------------------
+# -- projects ----------------------------------------------------------------------------
 
 def test_inside_a_project_the_project_file_name_is_used():
     view = _pe_view(PEBuilder().build().bytes())
@@ -274,7 +274,7 @@ def test_inside_a_project_the_project_file_name_is_used():
     assert adapter.run_triage(view)[0].file_name == "evil.exe"
 
 
-# -- B-B2: clearing while a triage run of the binary is in progress -----------------------------
+# -- clearing while a triage run of the binary is in progress -----------------------------
 
 def test_clear_is_refused_while_a_run_of_the_binary_is_in_progress(plugin_env, monkeypatch):
     view = _pe_view(PEBuilder(tls_callbacks=[0x1004]).build().bytes())
@@ -312,7 +312,7 @@ def test_clear_releases_the_claim_on_every_path(plugin_env, monkeypatch):
     assert plugin_env._IN_FLIGHT == set()
 
 
-# -- D-D2: the signatureFile setting names both commands -----------------------------------------
+# -- the signatureFile setting names both commands -----------------------------------------
 
 def test_the_signature_file_setting_names_both_commands(plugin_env):
     description = dict(plugin_env.SETTINGS)["pe_triage.signatureFile"]["description"]
