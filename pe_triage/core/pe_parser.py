@@ -1,4 +1,4 @@
-"""Lightweight PE parser: exactly the headers and tables that triage needs.
+"""PE parser for exactly the headers and tables that triage needs.
 
 :func:`parse_pe` reads the DOS header, the PE signature, the COFF file header,
 the optional header (PE32 and PE32+), the data directories, the section table,

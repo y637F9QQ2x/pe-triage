@@ -67,7 +67,7 @@ def der_length(data: bytes) -> Optional[int]:
         return 2 + first
     count = first & 0x7F
     if count == 0 or count > 4 or len(data) < 2 + count:
-        return None  # indefinite length or absurdly long
+        return None  # indefinite length, or a length field of more than 4 bytes
     return 2 + count + int.from_bytes(data[2:2 + count], "big")
 
 
